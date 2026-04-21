@@ -1,21 +1,22 @@
-# LLM Route Optimization — Working Prototype
+# LLM Route Optimization - Working Prototype
 
 A demo implementation of the five-stage pipeline from the white paper
-*LLM-Powered Multi-Objective Route Optimization* (March 2026). Reads a
-freight document, extracts constraints with Claude, normalizes them
-through a simplified Haulage Constraint Ontology, and solves a
-multi-objective VRP with Google OR-Tools.
+*LLM-Powered Multi-Objective Route Optimization*, extended with a
+**retailer-profile portfolio** view and a **carrier broker tendering**
+integration point.
 
 ## What's here
 
 ```
-app.py              Flask app — wires the five stages behind a JSON API
-geography.py        Chicago-metro synthetic routing graph (15 stops, 4 vehicles)
+app.py              Flask app - wires the pipeline stages behind a JSON API
+geography.py        Chicago-metro synthetic routing graph (15 stops, 6 vehicles)
 synthetic_docs.py   Three freight scenarios: pharma / retail / hazmat
-hco.py              Haulage Constraint Ontology — 8 constraint types, normalization, conflict detection
+hco.py              Haulage Constraint Ontology - 9 constraint types
 extractor.py        Claude API constraint extractor (with canned fallback)
-solver.py           Google OR-Tools multi-objective VRP solver
-templates/index.html, static/app.js   Single-page UI with Leaflet map
+solver.py           OR-Tools VRP: weight-aware vehicle pick + labor + utilization
+profiles.py         Seven retailer optimization profiles
+broker.py           Carrier broker adapter (mock + RateLinx stub)
+templates/index.html, static/app.js   Single-page UI with portfolio + map
 ```
 
 ## Setup
@@ -29,66 +30,106 @@ Three dependencies: Flask, OR-Tools, anthropic.
 ## Run
 
 ```bash
-# Option 1: with Claude API (real extraction)
-export ANTHROPIC_API_KEY=sk-...
-python app.py
-
-# Option 2: without API key (canned extraction — fully functional)
+# Optional: plug in real APIs
+export ANTHROPIC_API_KEY=sk-ant-...     # real LLM extraction (otherwise canned)
+export RATELINX_API_KEY=...             # real broker (otherwise mock)
 python app.py
 ```
 
-Then open **http://localhost:5000**.
+Open **http://localhost:5000**.
 
-## Using the UI
+## The user journey
 
-1. **Pick a document** from the dropdown — one of the three synthetic scenarios.
-2. **Run full pipeline** — extraction, normalization, and solve in sequence.
-3. Watch the middle column fill with extracted constraints and the HCO-normalized CSD.
-4. The map on the right shows the optimized route with numbered stops.
-5. **Adjust the dual-principal weight sliders** (bottom) and click **Re-solve** to see how the optimization trades off when manufacturer and retailer have different priorities.
-6. The **Alternatives** panel shows three pre-computed scenarios — time-first, cost-first, ESG-first — click any to preview its route on the map.
+1. **Pick a freight document** from the dropdown.
+2. **Run full pipeline** - extraction, HCO normalization, single-route solve,
+   and portfolio solve (one route per retailer profile) all in sequence.
+3. Review extracted constraints and the HCO-normalized CSD in the middle.
+4. **The portfolio table** lists one optimized route per profile. Each row
+   shows the chosen vehicle, miles, drive time, fuel cost, driver labor,
+   CO2, chargeback risk, load utilization, and total cost. The cheapest
+   row is starred.
+5. Click any row to preview that profile's route on the map and see the
+   profile's rationale ("why Home Depot picked differently").
+6. Click **Tender** on any row to submit that route to the carrier broker.
+   The mock RateLinx returns a realistic tender response: assigned carrier
+   (SCAC, name, specialties), confirmation number, accepted rate, and a
+   full expandable tender payload that mirrors EDI 204 shape.
+7. **Print driver manifest** at the top-right produces a printable dispatch
+   sheet for the currently-previewed route.
 
-## What this proves
+## Retailer profiles (in `profiles.py`)
 
-- **End-to-end pipeline works**: unstructured freight docs → structured constraints → solver → route.
-- **Vehicle selection is driven by extracted constraints**: pharma scenario auto-picks a reefer with heat; retail auto-picks a liftgate-equipped urban-capable box truck; hazmat picks the hazmat-certified tractor.
-- **Hard regulatory constraints are enforced**: hazmat loads cannot route through flagged stops; MABDs become hard time windows; HOS caps total route duration.
-- **Multi-objective trade-offs are visible**: moving sliders visibly changes the solution.
-- **Every routing decision is auditable** back to an HCO instance, which is traceable back to a source-document span.
+| Profile | Primary driver | Where it's used |
+|---|---|---|
+| Home Depot | Space utilization | Bulky hardgoods, minimize truck count |
+| Walmart OTIF | MABD / chargeback | OTIF program dominates cost structure |
+| Pharma | MABD + cold chain | Hospital/pharmacy replenishment |
+| ESG-Forward | Carbon emissions | SBTi-committed shippers |
+| Cost Discipline | Fuel + accessorial | Thin-margin 3PL fleet |
+| Costco | Pallet + MABD | Warehouse-style replenishment |
+| Balanced | Equal weights | Fallback when preferences unknown |
 
-## What this does NOT prove
+## Carrier broker integration
 
-- The paper's F1 0.91 constraint-extraction number — that requires the fine-tuned LoRA model on 50K annotated docs, which is out of scope for a prototype.
-- Production throughput, live EDI integration, or live ELD telematics.
-- Validated benchmarking against Solomon CVRPTW instances.
+`broker.py` defines a `CarrierBrokerClient` interface with two implementations:
 
-## Scale-up roadmap to investor-ready
+- **MockRateLinxClient** - default for the demo. Matches tenders to a pool
+  of realistic-looking carriers (Heartland, HazLine, UrbanBox, etc.) based
+  on equipment and specialty, returns ACCEPTED with confirmation number.
+- **RateLinxClient** - stub showing exactly where real HTTP calls plug in.
+  When `RATELINX_API_KEY`, `RATELINX_API_BASE`, and `RATELINX_TENANT_ID`
+  env vars are set, the factory returns this client. Tenders are sent as
+  POST to `{api_base}/tenders` with bearer auth.
 
-Ordered by commercial impact. Rough engineering estimates for a two-person team.
+The tender payload built by `broker.build_tender_payload` follows an
+EDI-204-like shape: shipper block, equipment, hazmat/cold-chain flags,
+ordered stops with MABD/appointment/services, totals, pricing. Swapping
+in any other broker (C.H. Robinson, Navisphere, MercuryGate) is a matter
+of mapping this dict to their API schema.
 
-| # | Upgrade | Effort | Value |
-|---|---|---|---|
-| 1 | Replace zero-shot Claude with fine-tuned LoRA + LLM tool-use extraction | 4-6 wks | Gets F1 from ~0.78 to paper's 0.91 claim |
-| 2 | Real PDF/email/EDI ingestion (Stage 1) — extend `synthetic_docs.py` | 2-3 wks | Handles real-world documents |
-| 3 | OSRM/HERE routing engine integration — replace `geography.py` matrices | 1-2 wks | Real road data + turn-by-turn |
-| 4 | NSGA-III multi-objective solver — replace weighted-sum | 2-3 wks | True Pareto front instead of perturbed runs |
-| 5 | Expand HCO to all 16 constraints from Table 1 | 2-3 wks | Full paper scope |
-| 6 | Full OWL 2 ontology with SHACL validation | 2-4 wks | Formal reasoning + patent claim strength |
-| 7 | Live ELD telematics integration — dynamic re-optimization | 4-6 wks | Mid-route re-routing on HOS updates |
-| 8 | Multi-vehicle multi-depot CVRPTW — expand `solver.py` | 2 wks | Fleet-level routing not just single-load |
-| 9 | Pilot deployment infra — auth, multi-tenant, audit logs | 4-6 wks | Real customer on-boarding |
+## What this proves (and doesn't)
+
+**Proves:**
+- End-to-end pipeline: unstructured docs -> constraints -> portfolio of routes -> tender.
+- Vehicle selection responds to extracted load capacity and retailer preferences.
+- Hard regulatory constraints (HOS driving-time cap, hazmat zone exclusions,
+  cold-chain equipment requirements) are enforced.
+- Every routing decision is auditable back to an HCO instance and source span.
+- Tendering API pattern matches how real broker integrations work.
+
+**Doesn't prove:**
+- F1 0.91 extraction (requires fine-tuned LoRA on 50K annotated docs).
+- Multi-vehicle split-tender (retail scenario's 24-pallet + urban Evanston
+  load is served by a compromise V_53_LIFT vehicle; real dispatch would
+  split across two trucks).
+- Real EDI/ELD integration, validated Solomon-benchmark performance.
+
+## Scale-up to investor-ready
+
+Same nine items as before, plus three new carrier/profile-specific ones:
+
+| # | Upgrade | Effort |
+|---|---|---|
+| 1 | Fine-tuned LoRA + tool-use extraction | 4-6 wks |
+| 2 | Real PDF/email/EDI 204 ingestion | 2-3 wks |
+| 3 | OSRM/HERE routing engine | 1-2 wks |
+| 4 | NSGA-III true Pareto front solver | 2-3 wks |
+| 5 | All 16 HCO constraints from Table 1 | 2-3 wks |
+| 6 | OWL 2 + SHACL formal validation | 2-4 wks |
+| 7 | Live ELD telematics | 4-6 wks |
+| 8 | Multi-vehicle CVRPTW + split-tender | 2 wks |
+| 9 | Pilot infra (auth, audit logs) | 4-6 wks |
+| 10 | Real RateLinx adapter (replace stub with HTTP) | 1-2 wks |
+| 11 | Persistent retailer profile DB + per-tenant editing | 1-2 wks |
+| 12 | Tender response polling + webhook receiver | 1 wk |
 
 ## Architecture map back to the paper
 
-| Paper stage | File |
+| Paper stage | Prototype file |
 |---|---|
-| §3 Stage 1 — Multi-format doc ingestion | `synthetic_docs.py` (prototype) |
-| §3 Stage 2 — LLM constraint extraction | `extractor.py` |
-| §3 Stage 3 — Ontology-based normalization | `hco.py` |
-| §3 Stage 4 — Dual-principal weight config | UI sliders in `static/app.js` |
-| §3 Stage 5 — Multi-objective solver | `solver.py` |
-| §4 Haulage Constraint Ontology | `hco.py` `CONSTRAINT_SCHEMA` |
-| §5.1 Objective function | `solver.py` `arc_cost` callback |
-| §5.2 Hard constraint enforcement | `solver.py` time dimension + vehicle filter |
-| §5.3 Dual-principal blending | `static/app.js` `collectWeights().blended` |
-| §5.4 Pareto scenario generation | `solver.py` `solve_scenarios` (perturbed weights) |
+| Stage 1 Doc ingestion | `synthetic_docs.py` |
+| Stage 2 LLM extraction | `extractor.py` |
+| Stage 3 HCO normalization | `hco.py` |
+| Stage 4 Dual-principal weights | UI sliders + `profiles.py` |
+| Stage 5 Multi-objective solver | `solver.py` (`solve_portfolio`) |
+| Tendering (new) | `broker.py` |

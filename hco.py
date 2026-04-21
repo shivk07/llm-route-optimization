@@ -1,37 +1,28 @@
 """
-Haulage Constraint Ontology (HCO) — simplified implementation.
+Haulage Constraint Ontology (HCO) - simplified implementation.
 
-In the paper (§4) this is an OWL 2 ontology with formal class hierarchies and
-SHACL validation. For the prototype we express it as Python dataclasses that
-(a) define the 8 supported constraint types, (b) validate extracted values,
-(c) normalize units, and (d) detect conflicts using the priority hierarchy:
+In the paper this is an OWL 2 ontology with formal class hierarchies and
+SHACL validation. For the prototype we express it as Python dataclasses
+that (a) define the supported constraint types, (b) validate extracted
+values, (c) normalize units, and (d) detect conflicts using the priority
+hierarchy:  Regulatory > Temporal > Physical > Cargo > Accessorial.
 
-    Regulatory > Temporal > Physical > Cargo > Accessorial
-
-The output is a Constraint Specification Document (CSD): a normalized JSON
-structure consumed by the solver.
-
-Swap target for investor build: rdflib with an OWL 2 DL reasoner; extraction
-maps become SPARQL INSERT queries; conflict detection uses SHACL shapes.
+Output is a Constraint Specification Document (CSD) consumed by the solver.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass, field, asdict
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
-import re
 
 
-# ---------- Constraint categories (priority order: earlier wins) ----------
 CATEGORIES = ["Regulatory", "Temporal", "Physical", "Cargo", "Accessorial"]
 
 
-# ---------- Schema descriptions fed into the LLM extraction prompt ----------
-# Each entry tells the LLM what to extract and what fields to produce.
 CONSTRAINT_SCHEMA = {
     "HOSLimit": {
         "category": "Regulatory",
-        "description": "Hours of Service limit per 49 CFR Part 395. Caps driving hours per day.",
+        "description": "Hours of Service limit per 49 CFR Part 395.",
         "fields": {
             "max_driving_hours": "number, default 11",
             "max_on_duty_hours": "number, default 14",
@@ -40,12 +31,12 @@ CONSTRAINT_SCHEMA = {
     },
     "MABD": {
         "category": "Temporal",
-        "description": "Must-Arrive-By Date/time. Latest acceptable delivery time with chargeback cost for violation.",
+        "description": "Must-Arrive-By Date/time with chargeback cost for violation.",
         "fields": {
-            "stop_id": "string (must match a stop ID)",
+            "stop_id": "string",
             "mabd_iso": "ISO 8601 datetime string in CT",
-            "chargeback_rate_per_hour": "number, dollars per hour late",
-            "chargeback_cap": "number, max chargeback dollars",
+            "chargeback_rate_per_hour": "number",
+            "chargeback_cap": "number",
         },
     },
     "AppointmentWindow": {
@@ -55,33 +46,33 @@ CONSTRAINT_SCHEMA = {
             "stop_id": "string",
             "window_start_iso": "ISO 8601 datetime",
             "window_end_iso": "ISO 8601 datetime",
-            "missed_penalty": "number, dollars",
+            "missed_penalty": "number",
         },
     },
     "HazmatRestriction": {
         "category": "Regulatory",
-        "description": "Routing exclusion for hazmat loads. Prohibits routing through flagged stops or zones.",
+        "description": "Routing exclusion for hazmat loads.",
         "fields": {
             "un_codes": "list of UN codes (strings)",
             "hazard_classes": "list of hazard classes",
-            "prohibited_zones": "list of stop IDs where routing is prohibited",
+            "prohibited_zones": "list of stop IDs",
         },
     },
     "ColdChainSpec": {
         "category": "Cargo",
         "description": "Refrigerated cold-chain temperature spec.",
         "fields": {
-            "set_temp_min_c": "number, minimum setpoint in Celsius",
-            "set_temp_max_c": "number, maximum setpoint in Celsius",
-            "max_excursion_minutes": "integer, max allowed minutes above set_temp_max",
-            "load_value_usd": "number, full condemnation cost if violated",
+            "set_temp_min_c": "number",
+            "set_temp_max_c": "number",
+            "max_excursion_minutes": "integer",
+            "load_value_usd": "number",
         },
     },
     "KeepFromFreezing": {
         "category": "Cargo",
         "description": "Do-not-freeze requirement; triggers heated trailer.",
         "fields": {
-            "min_temp_c": "number, below this = damage",
+            "min_temp_c": "number",
             "heated_trailer_required": "boolean",
         },
     },
@@ -90,7 +81,7 @@ CONSTRAINT_SCHEMA = {
         "description": "Liftgate equipment required at one or more stops.",
         "fields": {
             "stop_ids": "list of stop IDs requiring liftgate",
-            "added_dwell_minutes": "integer, extra service time per stop",
+            "added_dwell_minutes": "integer",
         },
     },
     "LumperService": {
@@ -102,16 +93,24 @@ CONSTRAINT_SCHEMA = {
             "avg_wait_minutes": "integer",
         },
     },
+    "LoadManifest": {
+        "category": "Cargo",
+        "description": "Per-stop load contents: pallet count, cube, weight.",
+        "fields": {
+            "stop_id": "string",
+            "pallet_count": "integer",
+            "cube_cuft": "number",
+            "weight_lb": "number",
+        },
+    },
 }
 
 
-# ---------- Unit normalization helpers ----------
 def f_to_c(f: float) -> float:
     return round((f - 32) * 5 / 9, 2)
 
 
-def normalize_temp(value: Any, unit_hint: str | None = None) -> float | None:
-    """Normalize a temperature value to Celsius. Unit hint may be 'F' or 'C'."""
+def normalize_temp(value, unit_hint=None):
     if value is None:
         return None
     try:
@@ -120,13 +119,11 @@ def normalize_temp(value: Any, unit_hint: str | None = None) -> float | None:
         return None
     if unit_hint and unit_hint.upper() == "F":
         return f_to_c(n)
-    # Heuristic: values > 50 are almost certainly Fahrenheit for cold-chain/KFF.
     if n > 50:
         return f_to_c(n)
     return round(n, 2)
 
 
-# ---------- CSD construction ----------
 @dataclass
 class ConstraintInstance:
     type: str
@@ -134,25 +131,19 @@ class ConstraintInstance:
     fields: dict
     source_span: str = ""
     confidence: float = 1.0
-    warnings: list[str] = field(default_factory=list)
+    warnings: list = field(default_factory=list)
 
 
-def normalize_extraction(extracted: list[dict]) -> list[ConstraintInstance]:
-    """
-    Take raw LLM extraction output and normalize into ConstraintInstances.
-    Each input dict is expected to have keys: type, fields, source_span, confidence.
-    Unknown constraint types are dropped with a warning.
-    """
-    out: list[ConstraintInstance] = []
+def normalize_extraction(extracted):
+    out = []
     for item in extracted:
         ctype = item.get("type")
         if ctype not in CONSTRAINT_SCHEMA:
             continue
         category = CONSTRAINT_SCHEMA[ctype]["category"]
         fields = dict(item.get("fields", {}))
-        warnings: list[str] = []
+        warnings = []
 
-        # Type-specific normalization
         if ctype == "ColdChainSpec":
             fields["set_temp_min_c"] = normalize_temp(
                 fields.get("set_temp_min_c") or fields.get("set_temp_min"),
@@ -164,7 +155,7 @@ def normalize_extraction(extracted: list[dict]) -> list[ConstraintInstance]:
             fields.pop("set_temp_max", None)
             fields.pop("temp_unit", None)
             if fields.get("set_temp_max_c") is not None and fields.get("set_temp_max_c") > 15:
-                warnings.append("Max setpoint above 15°C — unusual for cold chain")
+                warnings.append("Max setpoint above 15C - unusual for cold chain")
         elif ctype == "KeepFromFreezing":
             fields["min_temp_c"] = normalize_temp(
                 fields.get("min_temp_c") or fields.get("min_temp"),
@@ -172,15 +163,12 @@ def normalize_extraction(extracted: list[dict]) -> list[ConstraintInstance]:
             fields.pop("min_temp", None)
             fields.pop("temp_unit", None)
 
-        # MABD chargeback sanity
         if ctype == "MABD":
             if fields.get("chargeback_rate_per_hour") is None:
                 warnings.append("No chargeback rate detected; will use $0 penalty")
 
         out.append(ConstraintInstance(
-            type=ctype,
-            category=category,
-            fields=fields,
+            type=ctype, category=category, fields=fields,
             source_span=item.get("source_span", ""),
             confidence=float(item.get("confidence", 1.0)),
             warnings=warnings,
@@ -188,57 +176,37 @@ def normalize_extraction(extracted: list[dict]) -> list[ConstraintInstance]:
     return out
 
 
-# ---------- Conflict detection ----------
-def detect_conflicts(instances: list[ConstraintInstance]) -> list[dict]:
-    """
-    Lightweight rule-based conflict detection.
-    - MABD vs HOS: if any stop's MABD is tighter than HOS allows, flag.
-    - Liftgate vs vehicle class: surfaced later at solver time.
-    - ColdChain + KFF together: flag that equipment must satisfy both.
-    """
-    conflicts: list[dict] = []
-    by_type: dict[str, list[ConstraintInstance]] = {}
+def detect_conflicts(instances):
+    conflicts = []
+    by_type = {}
     for c in instances:
         by_type.setdefault(c.type, []).append(c)
 
-    # Cold chain + KFF simultaneously -> need reefer with heat
     if "ColdChainSpec" in by_type and "KeepFromFreezing" in by_type:
         conflicts.append({
             "severity": "info",
-            "message": ("Cold-chain and Keep-From-Freezing both present; "
-                        "requires reefer with heated capability."),
-            "resolution": "Select V_53_REEF (has both reefer and heated_trailer)."
+            "message": "Cold-chain and Keep-From-Freezing both present; requires reefer with heated capability.",
+            "resolution": "Select V_53_REEF (has both reefer and heated_trailer).",
         })
 
-    # MABD present without HOS -> synthesize a default HOS
     if "MABD" in by_type and "HOSLimit" not in by_type:
         conflicts.append({
             "severity": "info",
             "message": "No explicit HOS found; applying default 11/14 per 49 CFR 395.",
-            "resolution": "Default HOSLimit injected into CSD."
+            "resolution": "Default HOSLimit injected into CSD.",
         })
 
     return conflicts
 
 
-def build_csd(
-    instances: list[ConstraintInstance],
-    conflicts: list[dict],
-    scenario_id: str,
-    stop_ids: list[str],
-) -> dict:
-    """Produce the Constraint Specification Document consumed by the solver."""
-    # Inject default HOS if missing (see conflict rule above)
+def build_csd(instances, conflicts, scenario_id, stop_ids):
     if not any(c.type == "HOSLimit" for c in instances):
         instances.append(ConstraintInstance(
-            type="HOSLimit",
-            category="Regulatory",
+            type="HOSLimit", category="Regulatory",
             fields={"max_driving_hours": 11, "max_on_duty_hours": 14, "eld_required": True},
             source_span="(default, injected)",
-            confidence=1.0,
-            warnings=[],
+            confidence=1.0, warnings=[],
         ))
-
     return {
         "scenario_id": scenario_id,
         "stop_ids": stop_ids,

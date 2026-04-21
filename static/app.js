@@ -1,6 +1,4 @@
 // Single-page controller for the prototype UI.
-// Walks the user through the five pipeline stages, surfacing each
-// intermediate artifact (raw extraction, CSD, vehicle choice, route).
 
 const OBJECTIVES = [
   ["transit_time", "Transit time"],
@@ -11,7 +9,6 @@ const OBJECTIVES = [
   ["load_utilization", "Load utilization"],
 ];
 
-// Default weights for each principal (from Table 2 in the paper)
 const MANUFACTURER_DEFAULTS = {
   transit_time: 0.20, fuel_cost: 0.30, carbon: 0.25,
   chargeback: 0.10, accessorial: 0.05, load_utilization: 0.10,
@@ -28,11 +25,12 @@ let state = {
   currentExtraction: null,
   currentCSD: null,
   currentRuns: null,
+  currentPortfolio: null,
+  selectedProfile: null,
 };
 
 let map, routeLayer, stopLayer;
 
-// --- helpers ---
 function pillClass(category) {
   return {
     "Regulatory": "pill pill-reg",
@@ -44,12 +42,15 @@ function pillClass(category) {
 }
 
 async function api(path, body) {
-  const opts = body ? { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body) } : {};
+  const opts = body ? {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)
+  } : {};
   const res = await fetch(path, opts);
   return res.json();
 }
 
-// --- Initial load ---
 async function init() {
   state.scenarios = await api("/api/scenarios");
   const sel = document.getElementById("scenarioSelect");
@@ -105,7 +106,6 @@ function collectWeights() {
     if (el.dataset.group === "manufacturer") m[el.dataset.key] = val;
     else r[el.dataset.key] = val;
   });
-  // Blend = simple average (weighted-average blending mode from §5.3)
   const blended = {};
   for (const [k] of OBJECTIVES) blended[k] = (m[k] + r[k]) / 2;
   return { manufacturer: m, retailer: r, blended };
@@ -118,12 +118,10 @@ function updateWeightSummary() {
     `Blended weights sum to ${total.toFixed(2)} (auto-normalized before solve).`;
 }
 
-// --- Map ---
 function initMap() {
   map = L.map("map").setView([41.85, -87.85], 9);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 18,
-    attribution: "© OpenStreetMap"
+    maxZoom: 18, attribution: "(c) OpenStreetMap"
   }).addTo(map);
   stopLayer = L.layerGroup().addTo(map);
   routeLayer = L.layerGroup().addTo(map);
@@ -168,7 +166,6 @@ function renderRoute(route) {
   }
 }
 
-// --- Pipeline flow ---
 async function loadDocument(scenarioId) {
   const s = await api(`/api/scenario/${scenarioId}`);
   state.currentScenario = s;
@@ -179,8 +176,12 @@ async function loadDocument(scenarioId) {
   document.getElementById("csdJson").textContent = "";
   document.getElementById("conflicts").innerHTML = "";
   document.getElementById("routeSummary").innerHTML = "";
-  document.getElementById("altScenarios").innerHTML = "";
   document.getElementById("extractSource").textContent = "";
+  document.getElementById("portfolioTable").innerHTML =
+    `<tr><td colspan="11" class="text-center p-4 text-slate-500">Run the pipeline to generate a portfolio of route options.</td></tr>`;
+  document.getElementById("profileDetail").innerHTML = "";
+  document.getElementById("tenderPanel").innerHTML = "";
+  document.getElementById("printManifest").classList.add("hidden");
 }
 
 async function runFullPipeline() {
@@ -198,8 +199,14 @@ async function runFullPipeline() {
   state.currentCSD = csd;
   renderCSD(csd);
 
-  btn.textContent = "Solving...";
+  btn.textContent = "Solving single-route...";
   await resolveOnly();
+
+  btn.textContent = "Solving portfolio (7 profiles)...";
+  document.getElementById("portfolioStatus").textContent = "Running solver once per profile...";
+  const port = await api("/api/solve_portfolio", { csd });
+  state.currentPortfolio = port.portfolio;
+  renderPortfolio(port.portfolio);
 
   btn.disabled = false; btn.textContent = "Run full pipeline";
 }
@@ -215,7 +222,7 @@ async function resolveOnly() {
 function renderExtraction(extraction) {
   const box = document.getElementById("constraints");
   document.getElementById("extractSource").textContent =
-    `— source: ${extraction.source || "?"}${extraction.fallback_reason ? " (fallback: " + extraction.fallback_reason + ")" : ""}`;
+    `- source: ${extraction.source || "?"}${extraction.fallback_reason ? " (fallback: " + extraction.fallback_reason + ")" : ""}`;
   box.innerHTML = "";
   (extraction.constraints || []).forEach(c => {
     const el = document.createElement("div");
@@ -226,7 +233,7 @@ function renderExtraction(extraction) {
         <span class="text-xs text-slate-500">conf ${(c.confidence*100).toFixed(0)}%</span>
       </div>
       <pre class="text-[11px] text-slate-700 mt-1">${JSON.stringify(c.fields, null, 2)}</pre>
-      <div class="text-[10px] italic text-slate-500 mt-1">“${(c.source_span || "").slice(0, 180)}”</div>
+      <div class="text-[10px] italic text-slate-500 mt-1">"${(c.source_span || "").slice(0, 180)}"</div>
     `;
     box.appendChild(el);
   });
@@ -239,10 +246,9 @@ function renderCSD(csd) {
     const el = document.createElement("div");
     el.className = "text-xs p-2 rounded mb-1 " +
       (c.severity === "info" ? "bg-amber-50 text-amber-800" : "bg-red-50 text-red-800");
-    el.innerHTML = `<b>${c.severity}:</b> ${c.message} <span class="italic">→ ${c.resolution}</span>`;
+    el.innerHTML = `<b>${c.severity}:</b> ${c.message} <span class="italic">=> ${c.resolution}</span>`;
     confEl.appendChild(el);
   });
-
   const summary = {};
   (csd.constraints || []).forEach(c => {
     summary[c.category] = (summary[c.category] || 0) + 1;
@@ -261,18 +267,17 @@ function renderRuns(runs) {
     renderRoute(primary.route);
     const m = primary.metrics;
     const lb = m.driver_labor_breakdown || {};
+    const u = m.utilization || {};
     document.getElementById("routeSummary").innerHTML = `
       <div class="grid grid-cols-2 gap-x-4 gap-y-1">
         <span>Vehicle:</span><span class="text-right font-medium">${primary.vehicle.name}</span>
         <span>Total miles:</span><span class="text-right font-medium">${m.total_miles}</span>
         <span>Drive time:</span><span class="text-right font-medium">${((lb.drive_minutes||0)/60).toFixed(1)} hr</span>
-        <span>Service time:</span><span class="text-right font-medium">${((lb.service_minutes||0)/60).toFixed(1)} hr</span>
         <span>On-duty wait:</span><span class="text-right font-medium">${((lb.onduty_wait_minutes||0)/60).toFixed(1)} hr</span>
-        <span>Off-duty rest:</span><span class="text-right font-medium text-slate-500">${((lb.offduty_rest_minutes||0)/60).toFixed(1)} hr</span>
+        <span>Utilization:</span><span class="text-right font-medium">${u.pallet_util_pct||0}% (${u.pallets_loaded||0}/${u.pallet_capacity||0} pallets)</span>
         <span>Fuel cost:</span><span class="text-right font-medium">$${m.fuel_cost_usd}</span>
         <span>Driver labor:</span><span class="text-right font-medium">$${m.driver_labor_usd||0}</span>
-        <span>Accessorial:</span><span class="text-right font-medium">$${m.accessorial_usd}${m.detention_usd>0?` <span class="text-[10px] text-slate-500">(incl. $${m.detention_usd} detention)</span>`:""}</span>
-        <span>CO₂:</span><span class="text-right font-medium">${m.co2_kg} kg</span>
+        <span>Accessorial:</span><span class="text-right font-medium">$${m.accessorial_usd}</span>
         <span>Chargeback risk:</span><span class="text-right font-medium ${m.chargeback_usd > 0 ? "text-red-600":""}">$${m.chargeback_usd}</span>
         <span class="font-semibold pt-1 border-t">Total cost:</span><span class="text-right font-bold pt-1 border-t">$${m.total_cost_usd||0}</span>
       </div>
@@ -281,41 +286,173 @@ function renderRuns(runs) {
     document.getElementById("routeSummary").innerHTML =
       `<div class="text-red-700 font-medium">Infeasible: ${(primary||{}).reason||"no solution"}</div>`;
   }
-
-  const alt = document.getElementById("altScenarios");
-  alt.innerHTML = "";
-  runs.slice(1).forEach(r => {
-    const m = r.metrics || {};
-    const el = document.createElement("div");
-    el.className = "border rounded p-2 bg-slate-50 hover:bg-slate-100 cursor-pointer";
-    el.innerHTML = `
-      <div class="font-semibold capitalize">${r.label.replace("_"," ")}</div>
-      ${r.feasible ? `
-        <div>Miles: ${m.total_miles}</div>
-        <div>Fuel: $${m.fuel_cost_usd}</div>
-        <div>Labor: $${m.driver_labor_usd||0}</div>
-        <div>CO₂: ${m.co2_kg} kg</div>
-        <div class="${m.chargeback_usd > 0 ? 'text-red-600' : ''}">Chg: $${m.chargeback_usd}</div>
-        <div class="font-semibold">Total: $${m.total_cost_usd||0}</div>
-      ` : '<div class="text-red-700">Infeasible</div>'}
-    `;
-    el.addEventListener("click", () => {
-      if (r.feasible) renderRoute(r.route);
-    });
-    alt.appendChild(el);
-  });
 }
 
-// ---- Driver manifest (printable hard copy) ----
+function renderPortfolio(portfolio) {
+  const tbody = document.getElementById("portfolioTable");
+  tbody.innerHTML = "";
+  document.getElementById("portfolioStatus").textContent =
+    `${portfolio.length} profiles solved. Click any row to preview; click Tender to submit to broker.`;
 
+  // Find cheapest for visual highlight
+  let cheapest = Infinity;
+  portfolio.forEach(p => {
+    const m = (p.result || {}).metrics || {};
+    if (p.result && p.result.feasible && m.total_cost_usd < cheapest) cheapest = m.total_cost_usd;
+  });
+
+  portfolio.forEach((p, idx) => {
+    const r = p.result || {};
+    const m = r.metrics || {};
+    const u = m.utilization || {};
+    const lb = m.driver_labor_breakdown || {};
+    const tr = document.createElement("tr");
+    tr.className = "profile-row border-b";
+    tr.dataset.profileId = p.profile_id;
+
+    if (!r.feasible) {
+      tr.innerHTML = `
+        <td class="p-2"><b>${p.profile_icon || ""} ${p.profile_name}</b></td>
+        <td class="p-2 text-red-700" colspan="10">Infeasible: ${r.reason || "no solution"}</td>
+      `;
+    } else {
+      const isCheapest = Math.abs(m.total_cost_usd - cheapest) < 0.01;
+      tr.innerHTML = `
+        <td class="p-2">
+          <div><b>${p.profile_icon || ""} ${p.profile_name}</b></div>
+          <div class="text-[10px] text-slate-500">${p.profile_summary || ""}</div>
+        </td>
+        <td class="p-2">${r.vehicle.name}</td>
+        <td class="p-2 text-right">${m.total_miles}</td>
+        <td class="p-2 text-right">${((lb.drive_minutes||0)/60).toFixed(1)}</td>
+        <td class="p-2 text-right">$${m.fuel_cost_usd}</td>
+        <td class="p-2 text-right">$${m.driver_labor_usd||0}</td>
+        <td class="p-2 text-right">${m.co2_kg}</td>
+        <td class="p-2 text-right ${m.chargeback_usd>0?'text-red-600':''}">$${m.chargeback_usd}</td>
+        <td class="p-2 text-right">${u.pallet_util_pct||0}</td>
+        <td class="p-2 text-right font-bold ${isCheapest?'text-teal-700':''}">$${m.total_cost_usd||0}${isCheapest?' ★':''}</td>
+        <td class="p-2 text-center">
+          <button class="tender-btn bg-teal-600 text-white text-xs px-2 py-1 rounded hover:bg-teal-700"
+                  data-idx="${idx}">Tender</button>
+        </td>
+      `;
+    }
+
+    tr.addEventListener("click", (e) => {
+      if (e.target.classList.contains("tender-btn")) return;  // let the button handle
+      selectProfile(idx);
+    });
+    tbody.appendChild(tr);
+  });
+
+  // Wire up tender buttons
+  document.querySelectorAll(".tender-btn").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const idx = parseInt(btn.dataset.idx);
+      selectProfile(idx);
+      tenderRoute(idx);
+    });
+  });
+
+  // Auto-select first feasible profile
+  const firstFeasible = portfolio.findIndex(p => p.result && p.result.feasible);
+  if (firstFeasible >= 0) selectProfile(firstFeasible);
+}
+
+function selectProfile(idx) {
+  const portfolio = state.currentPortfolio || [];
+  const p = portfolio[idx];
+  if (!p || !p.result || !p.result.feasible) return;
+  state.selectedProfile = p;
+
+  // Highlight the row
+  document.querySelectorAll(".profile-row").forEach(tr => tr.classList.remove("selected"));
+  const selectedRow = document.querySelector(`.profile-row[data-profile-id="${p.profile_id}"]`);
+  if (selectedRow) selectedRow.classList.add("selected");
+
+  // Update route preview map
+  renderRoute(p.result.route);
+
+  // Rationale panel
+  document.getElementById("profileDetail").innerHTML = `
+    <div class="bg-slate-50 border rounded p-3 text-xs">
+      <b>${p.profile_icon || ""} ${p.profile_name}</b> - weights:
+      ${OBJECTIVES.map(([k,lbl]) =>
+        `<span class="pill ${((p.weights[k]||0)>=0.3)?'pill-reg':'pill-acc'} mr-1">${lbl}: ${((p.weights[k]||0)*100).toFixed(0)}%</span>`
+      ).join("")}
+      <div class="mt-2 text-slate-700 italic">${p.profile_rationale}</div>
+    </div>`;
+}
+
+async function tenderRoute(idx) {
+  const portfolio = state.currentPortfolio || [];
+  const p = portfolio[idx];
+  if (!p || !p.result || !p.result.feasible) return;
+  const panel = document.getElementById("tenderPanel");
+  panel.innerHTML = `<div class="text-xs text-slate-500 p-2">Submitting tender to broker...</div>`;
+
+  try {
+    const res = await api("/api/tender", {
+      run: p.result,
+      csd: state.currentCSD,
+      profile: { id: p.profile_id, name: p.profile_name },
+    });
+    renderTenderResponse(res);
+  } catch (e) {
+    panel.innerHTML = `<div class="tender-response error">Tender failed: ${e}</div>`;
+  }
+}
+
+function renderTenderResponse(res) {
+  const panel = document.getElementById("tenderPanel");
+  const r = res.response || {};
+  const pl = res.payload || {};
+  const carrier = r.assigned_carrier || {};
+  const isError = r.status !== "ACCEPTED";
+  panel.innerHTML = `
+    <div class="tender-response ${isError?'error':''}">
+      <div class="flex justify-between items-start">
+        <div>
+          <div class="font-semibold text-sm">Tender ${r.status || "?"} - ${r.tender_id || "?"}</div>
+          <div class="text-[11px] text-slate-600">via ${r.broker || "?"} - ${r.submitted_at || ""}</div>
+        </div>
+        <div class="text-right">
+          <div class="text-[11px] text-slate-600">Confirmation</div>
+          <div class="font-mono">${r.confirmation_number || "-"}</div>
+        </div>
+      </div>
+      <hr class="my-2 border-emerald-200">
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <div class="text-[11px] font-semibold text-slate-700">Assigned carrier</div>
+          <div>${carrier.name || "-"} (${carrier.scac || "-"})</div>
+          <div class="text-[11px] text-slate-600">Specialties: ${(carrier.specialties||[]).join(", ")}</div>
+          <div class="text-[11px] text-slate-600">Expected ACK in ~${r.carrier_ack_in_seconds || "?"}s</div>
+        </div>
+        <div>
+          <div class="text-[11px] font-semibold text-slate-700">Pricing</div>
+          <div>Accepted rate: <b>$${r.accepted_rate_usd || 0}</b></div>
+          <div class="text-[11px] text-slate-600">Fuel surcharge included: $${(pl.pricing||{}).fuel_surcharge_usd || 0}</div>
+          <div class="text-[11px] text-slate-600">Accessorial: $${(pl.pricing||{}).accessorial_usd || 0}</div>
+        </div>
+      </div>
+      <div class="mt-2 text-[11px] italic">${r.notes || ""}</div>
+      <details class="mt-2 text-[11px]">
+        <summary class="cursor-pointer text-slate-600">View full tender payload (${pl.stops?pl.stops.length:0} stops)</summary>
+        <pre class="mt-1 bg-white border rounded p-2 max-h-60 overflow-auto">${JSON.stringify(pl, null, 2)}</pre>
+      </details>
+    </div>`;
+}
+
+// ---- Driver manifest (existing) ----
 function esc(s) {
-  return String(s ?? "")
+  return String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&#039;");
 }
 
 function fmtClock(minutesFromStart) {
-  // Dispatch time is 2026-04-20T14:00 CT per solver.py DAY_START.
   const start = new Date("2026-04-20T14:00:00-05:00");
   const d = new Date(start.getTime() + minutesFromStart * 60000);
   return d.toLocaleString("en-US", {
@@ -346,7 +483,6 @@ function apptForStop(stopId) {
 }
 
 function serviceRequirementsForStop(stopId) {
-  // Walk the CSD to collect everything the driver needs to know at this stop.
   const reqs = [];
   if (!state.currentCSD) return reqs;
   for (const c of state.currentCSD.constraints || []) {
@@ -355,39 +491,10 @@ function serviceRequirementsForStop(stopId) {
       reqs.push({ label: "LIFTGATE", detail: `+${f.added_dwell_minutes || 15} min service` });
     }
     if (c.type === "LumperService" && f.stop_id === stopId) {
-      reqs.push({ label: "LUMPER",
-                  detail: `Pay $${f.lumper_fee_usd} — ~${f.avg_wait_minutes} min wait` });
+      reqs.push({ label: "LUMPER", detail: `Pay $${f.lumper_fee_usd} - ~${f.avg_wait_minutes} min wait` });
     }
   }
   return reqs;
-}
-
-function coldChainSpec() {
-  if (!state.currentCSD) return null;
-  const c = (state.currentCSD.constraints || []).find(c => c.type === "ColdChainSpec");
-  if (!c) return null;
-  return {
-    min: c.fields.set_temp_min_c, max: c.fields.set_temp_max_c,
-    excursion: c.fields.max_excursion_minutes, value: c.fields.load_value_usd,
-  };
-}
-
-function kffSpec() {
-  if (!state.currentCSD) return null;
-  const c = (state.currentCSD.constraints || []).find(c => c.type === "KeepFromFreezing");
-  if (!c) return null;
-  return { min: c.fields.min_temp_c };
-}
-
-function hazmatSpec() {
-  if (!state.currentCSD) return null;
-  const c = (state.currentCSD.constraints || []).find(c => c.type === "HazmatRestriction");
-  if (!c) return null;
-  return {
-    codes: c.fields.un_codes || [],
-    classes: c.fields.hazard_classes || [],
-    prohibited: c.fields.prohibited_zones || [],
-  };
 }
 
 function buildManifestHtml() {
@@ -398,29 +505,26 @@ function buildManifestHtml() {
   const csd = state.currentCSD || {};
   const v = run.vehicle;
   const m = run.metrics;
-  const cc = coldChainSpec();
-  const kff = kffSpec();
-  const hz = hazmatSpec();
-
   const manifestId = "MF-" + Date.now().toString().slice(-8);
   const generated = new Date().toLocaleString("en-US",
     { timeZone: "America/Chicago", dateStyle: "medium", timeStyle: "short" });
 
-  // Stop rows ------------------------------------------------------------------
   const stopRows = run.route.map((sid, idx) => {
     const stop = state.stops[sid];
     if (!stop) return "";
     const arrMin = (run.arrival_times_min || {})[sid];
-    const arrStr = (arrMin !== undefined) ? fmtClock(arrMin) : "—";
+    const arrStr = (arrMin !== undefined) ? fmtClock(arrMin) : "-";
     const mabd = mabdForStop(sid);
     const appt = apptForStop(sid);
     const reqs = serviceRequirementsForStop(sid);
 
     let windowCell = "";
     if (appt) {
-      windowCell = `APPT ${new Date(appt.start).toLocaleTimeString("en-US",
-        {timeZone:"America/Chicago",hour:"numeric",minute:"2-digit"})}–${new Date(appt.end).toLocaleTimeString("en-US",
-        {timeZone:"America/Chicago",hour:"numeric",minute:"2-digit"})}`;
+      const s = new Date(appt.start).toLocaleTimeString("en-US",
+        {timeZone:"America/Chicago",hour:"numeric",minute:"2-digit"});
+      const e = new Date(appt.end).toLocaleTimeString("en-US",
+        {timeZone:"America/Chicago",hour:"numeric",minute:"2-digit"});
+      windowCell = `APPT ${s}-${e}`;
     } else if (mabd) {
       windowCell = `MABD ${mabd.toLocaleString("en-US",
         {timeZone:"America/Chicago",month:"short",day:"numeric",hour:"numeric",minute:"2-digit"})}`;
@@ -432,24 +536,14 @@ function buildManifestHtml() {
       `<span class="tag">${esc(r.label)}</span><span class="tag-note">${esc(r.detail)}</span>`
     ).join(" ");
 
-    const notes = [];
-    if (stop.dock_height_ft === 0) notes.push("Ground-level, no dock");
-    if (stop.urban_access) notes.push("Urban access — tight turn radius");
-    if (stop.hazmat_prohibited) notes.push("HAZMAT PROHIBITED");
-    if (stop.cold_storage) notes.push("Cold storage on-site");
-    if (stop.notes) notes.push(stop.notes);
-
     return `
       <tr>
         <td class="seq">${idx}</td>
-        <td>
-          <div class="stopname">${esc(stop.name)}</div>
-          <div class="stopmeta">${esc(stop.id)} · ${stop.lat.toFixed(4)}, ${stop.lon.toFixed(4)}</div>
-          ${notes.length ? `<div class="stopnotes">${esc(notes.join(" · "))}</div>` : ""}
-        </td>
+        <td><div class="stopname">${esc(stop.name)}</div>
+            <div class="stopmeta">${esc(stop.id)}</div></td>
         <td>${esc(windowCell)}</td>
         <td>${esc(arrStr)}</td>
-        <td>${reqTags || "<span class=muted>—</span>"}</td>
+        <td>${reqTags || '<span class="muted">-</span>'}</td>
         <td class="sig">
           <div>Arrived ____:____</div>
           <div>Departed ____:____</div>
@@ -458,224 +552,76 @@ function buildManifestHtml() {
       </tr>`;
   }).join("");
 
-  // Audit trail ----------------------------------------------------------------
-  const auditRows = (csd.constraints || []).map(c => `
-    <tr>
-      <td>${esc(c.type)}</td>
-      <td>${esc(c.category)}</td>
-      <td>${esc((c.source_span || "").slice(0, 200))}</td>
-      <td>${(c.confidence ?? 1).toFixed(2)}</td>
-    </tr>`).join("");
-
-  // Chargeback exposure --------------------------------------------------------
-  const mabdRows = (csd.constraints || [])
-    .filter(c => c.type === "MABD")
-    .map(c => {
-      const f = c.fields;
-      return `<tr>
-        <td>${esc(f.stop_id)}</td>
-        <td>${esc(new Date(f.mabd_iso).toLocaleString("en-US",
-          {timeZone:"America/Chicago",month:"short",day:"numeric",hour:"numeric",minute:"2-digit"}))}</td>
-        <td>$${Number(f.chargeback_rate_per_hour||0).toLocaleString()}/hr</td>
-        <td>$${Number(f.chargeback_cap||0).toLocaleString()} cap</td>
-      </tr>`;
-    }).join("");
-
   return `<!doctype html><html><head>
-<meta charset="utf-8">
-<title>Driver Manifest ${manifestId}</title>
+<meta charset="utf-8"><title>Driver Manifest ${manifestId}</title>
 <style>
   @page { size: Letter; margin: 0.4in; }
-  * { box-sizing: border-box; }
-  body { font-family: -apple-system, "Helvetica Neue", Arial, sans-serif;
-         color: #111; font-size: 11px; margin: 0; padding: 0; }
+  body { font-family: Arial, sans-serif; color: #111; font-size: 11px; margin: 0; }
+  .sheet { padding: 0.4in; max-width: 8.5in; margin: 0 auto; }
   h1 { font-size: 16px; margin: 0; letter-spacing: 1px; }
-  h2 { font-size: 12px; margin: 14px 0 6px; border-bottom: 1px solid #111;
-       padding-bottom: 2px; letter-spacing: 0.5px; }
-  .header { display: flex; justify-content: space-between; align-items: flex-start;
-            border: 2px solid #111; padding: 8px 12px; }
-  .header .right { text-align: right; }
-  .header .bigno { font-size: 18px; font-weight: 700; font-family: "Menlo","Courier New",monospace; }
+  h2 { font-size: 12px; margin: 14px 0 6px; border-bottom: 1px solid #111; padding-bottom: 2px; }
+  .header { display: flex; justify-content: space-between; border: 2px solid #111; padding: 8px 12px; }
+  .kv { display: grid; grid-template-columns: 120px 1fr; font-size: 11px; row-gap: 2px; }
+  .kv dt { font-weight: 600; }
   .twocol { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
   .box { border: 1px solid #333; padding: 8px 10px; }
-  .kv { display: grid; grid-template-columns: 120px 1fr; font-size: 11px; row-gap: 2px; }
-  .kv dt { font-weight: 600; color: #333; }
-  .warn { border: 2px solid #b91c1c; background: #fef2f2; padding: 6px 10px; margin-top: 10px;
-          font-weight: 600; color: #7f1d1d; }
-  .info { border: 1px solid #0f766e; background: #f0fdfa; padding: 6px 10px; margin-top: 10px; }
   table { width: 100%; border-collapse: collapse; margin-top: 4px; }
-  th, td { border: 1px solid #333; padding: 4px 6px; vertical-align: top; text-align: left;
-           font-size: 10px; }
-  th { background: #f1f5f9; font-weight: 700; font-size: 10px; }
+  th, td { border: 1px solid #333; padding: 4px 6px; vertical-align: top; text-align: left; font-size: 10px; }
+  th { background: #f1f5f9; }
   td.seq { font-size: 14px; font-weight: 700; text-align: center; width: 28px; }
-  td.sig { font-size: 9px; color: #333; width: 150px; }
-  td.sig div { margin: 2px 0; border-bottom: 1px dotted #888; padding-bottom: 1px; }
-  .stopname { font-weight: 600; }
-  .stopmeta { color: #555; font-size: 9px; font-family: "Menlo","Courier New",monospace; }
-  .stopnotes { color: #7f1d1d; font-size: 9px; margin-top: 2px; }
+  td.sig { font-size: 9px; width: 150px; }
+  td.sig div { margin: 2px 0; border-bottom: 1px dotted #888; }
   .tag { display: inline-block; background: #111; color: #fff; font-weight: 700;
-         padding: 1px 5px; font-size: 9px; letter-spacing: 0.3px; }
+         padding: 1px 5px; font-size: 9px; }
   .tag-note { margin-right: 6px; font-size: 9px; color: #333; }
   .muted { color: #aaa; }
-  .sigblock { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
-  .sigline { border-top: 1px solid #111; padding-top: 4px; font-size: 10px; }
-  .pagebreak { page-break-before: always; }
-  .checkboxes label { display: block; margin: 2px 0; font-size: 10px; }
-  .checkboxes input { margin-right: 6px; }
-  footer { font-size: 9px; color: #555; text-align: center; border-top: 1px solid #ccc;
-           padding-top: 4px; margin-top: 18px; }
+  .stopname { font-weight: 600; }
+  .stopmeta { color: #555; font-size: 9px; }
   @media screen { body { padding: 20px; background: #eef1f4; }
-                  .sheet { background: #fff; padding: 0.4in; max-width: 8.5in;
-                           margin: 0 auto 20px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); } }
-  @media print { .sheet { padding: 0; } }
-</style></head><body>
-<div class="sheet">
-
+                  .sheet { background: #fff; box-shadow: 0 2px 10px rgba(0,0,0,0.1); } }
+</style></head><body><div class="sheet">
   <div class="header">
-    <div>
-      <h1>DRIVER DISPATCH MANIFEST</h1>
-      <div style="margin-top:4px;">${esc(scenario.title || "")}</div>
-      <div style="margin-top:2px;font-size:10px;color:#333;">
-        Generated ${esc(generated)} CT · Dispatch 2026-04-20 14:00 CT
-      </div>
+    <div><h1>DRIVER DISPATCH MANIFEST</h1>
+      <div>${esc(scenario.title || "")}</div>
+      <div style="font-size:10px;color:#333;">Generated ${esc(generated)} CT</div>
     </div>
-    <div class="right">
-      <div style="font-size:9px;color:#555;">MANIFEST #</div>
-      <div class="bigno">${manifestId}</div>
-      <div style="margin-top:6px;font-size:9px;color:#555;">SCENARIO</div>
-      <div style="font-family:Menlo,monospace;">${esc(scenario.scenario || "")}</div>
+    <div style="text-align:right;">
+      <div style="font-size:9px;">MANIFEST #</div>
+      <div style="font-size:18px;font-weight:700;font-family:monospace;">${manifestId}</div>
     </div>
   </div>
-
   <div class="twocol">
-    <div class="box">
-      <h2 style="margin-top:0;border:none;">Driver</h2>
-      <div class="kv">
-        <dt>Name</dt><dd>____________________________</dd>
-        <dt>CDL #</dt><dd>____________________________</dd>
-        <dt>Endorsements</dt><dd>${hz ? "HAZMAT REQUIRED" : "Standard"}</dd>
-        <dt>HOS remaining</dt><dd>_____ hr (verify before departure)</dd>
-        <dt>Phone</dt><dd>____________________________</dd>
-      </div>
-    </div>
-    <div class="box">
-      <h2 style="margin-top:0;border:none;">Vehicle Assignment</h2>
+    <div class="box"><h2 style="margin-top:0;border:none;">Vehicle</h2>
       <div class="kv">
         <dt>Class</dt><dd>${esc(v.name)}</dd>
-        <dt>Vehicle ID</dt><dd>${esc(v.id)}</dd>
-        <dt>GVW</dt><dd>${v.gvw_lb.toLocaleString()} lb max</dd>
-        <dt>Reefer</dt><dd>${cc ? `SET ${cc.min}–${cc.max}°C (verify logger)` : "n/a"}</dd>
-        <dt>Liftgate</dt><dd>${serviceRequirementsForStop(run.route[1])?.some(r=>r.label==="LIFTGATE") || csd.constraints.some(c=>c.type==="LiftgateRequirement") ? "YES — test before departure" : "n/a"}</dd>
-        <dt>Hazmat placards</dt><dd>${hz ? hz.classes.join(", ") : "n/a"}</dd>
+        <dt>Capacity</dt><dd>${v.pallet_capacity} pallets</dd>
+        <dt>Loaded</dt><dd>${m.utilization ? m.utilization.pallets_loaded : "?"} pallets (${m.utilization ? m.utilization.pallet_util_pct : "?"}%)</dd>
+      </div>
+    </div>
+    <div class="box"><h2 style="margin-top:0;border:none;">Route summary</h2>
+      <div class="kv">
+        <dt>Stops</dt><dd>${run.route.length - 1}</dd>
+        <dt>Miles</dt><dd>${m.total_miles}</dd>
+        <dt>Drive hr</dt><dd>${(m.total_minutes/60).toFixed(1)}</dd>
+        <dt>Total cost</dt><dd><b>$${m.total_cost_usd}</b></dd>
       </div>
     </div>
   </div>
-
-  ${cc ? `<div class="warn">COLD CHAIN: Maintain ${cc.min}–${cc.max}°C. Max excursion ${cc.excursion} min cumulative. Load value $${Number(cc.value||0).toLocaleString()}. Log temp at every stop.</div>` : ""}
-  ${kff ? `<div class="warn">KEEP FROM FREEZING: Do not allow product below ${kff.min}°C. Use heated trailer.</div>` : ""}
-  ${hz ? `<div class="warn">HAZMAT — ${hz.codes.join(", ")} · ${hz.classes.join(", ")}. Prohibited zones: ${hz.prohibited.join(", ") || "see 49 CFR 397.67"}. ERG kit required.</div>` : ""}
-
-  <h2>Route Summary</h2>
-  <div class="twocol" style="margin-top:0;">
-    <div class="box"><div class="kv">
-      <dt>Total stops</dt><dd>${run.route.length - 1} deliveries</dd>
-      <dt>Total miles</dt><dd>${m.total_miles}</dd>
-      <dt>Drive time</dt><dd>${(m.total_minutes/60).toFixed(1)} hr</dd>
-      <dt>Fuel estimate</dt><dd>${m.fuel_gal} gal / $${m.fuel_cost_usd}</dd>
-      <dt>CO₂ estimate</dt><dd>${m.co2_kg} kg</dd>
-      <dt>HOS margin</dt><dd>${(11 - m.total_minutes/60).toFixed(1)} hr under limit</dd>
-    </div></div>
-    <div class="box"><div class="kv">
-      <dt>Driver labor</dt><dd><b>$${m.driver_labor_usd||0}</b> (on-duty @ $${(m.driver_labor_breakdown||{}).hourly_wage_usd||0}/hr)</dd>
-      <dt>&nbsp;&nbsp;• Drive</dt><dd>${(((m.driver_labor_breakdown||{}).drive_minutes||0)/60).toFixed(1)} hr</dd>
-      <dt>&nbsp;&nbsp;• Service</dt><dd>${(((m.driver_labor_breakdown||{}).service_minutes||0)/60).toFixed(1)} hr</dd>
-      <dt>&nbsp;&nbsp;• On-duty wait</dt><dd>${(((m.driver_labor_breakdown||{}).onduty_wait_minutes||0)/60).toFixed(1)} hr</dd>
-      <dt>&nbsp;&nbsp;• Off-duty rest</dt><dd style="color:#555;">${(((m.driver_labor_breakdown||{}).offduty_rest_minutes||0)/60).toFixed(1)} hr (unpaid)</dd>
-      <dt>Accessorial</dt><dd>$${m.accessorial_usd}${m.detention_usd>0?` <span style="font-size:9px;color:#555;">(incl. $${m.detention_usd} detention)</span>`:""}</dd>
-      <dt>Chargeback risk</dt><dd style="${m.chargeback_usd>0?'color:#b91c1c;font-weight:700':''}">$${m.chargeback_usd}</dd>
-      <dt style="border-top:1px solid #333;padding-top:2px;"><b>TOTAL cost</b></dt><dd style="border-top:1px solid #333;padding-top:2px;"><b>$${m.total_cost_usd||0}</b></dd>
-    </div></div>
-  </div>
-
-  <h2>Stop Sequence</h2>
+  <h2>Stop sequence</h2>
   <table>
-    <thead><tr>
-      <th>#</th><th>Stop</th><th>Window</th><th>Plan ETA</th>
-      <th>Service</th><th>Driver log</th>
-    </tr></thead>
+    <thead><tr><th>#</th><th>Stop</th><th>Window</th><th>ETA</th><th>Service</th><th>Driver log</th></tr></thead>
     <tbody>${stopRows}</tbody>
   </table>
-
-  <h2>Pre-trip checklist</h2>
-  <div class="twocol checkboxes">
-    <div class="box">
-      <label><input type="checkbox"> DVIR pre-trip inspection completed</label>
-      <label><input type="checkbox"> ELD logged in, HOS clock verified</label>
-      <label><input type="checkbox"> Fuel, oil, tire pressure checked</label>
-      <label><input type="checkbox"> BOL and this manifest on-board</label>
-      <label><input type="checkbox"> Emergency contact numbers verified</label>
-    </div>
-    <div class="box">
-      ${cc ? '<label><input type="checkbox"> Reefer set point verified and running</label>' : ""}
-      ${cc ? '<label><input type="checkbox"> Temperature logger armed and sealed</label>' : ""}
-      ${hz ? '<label><input type="checkbox"> Placards mounted (4 sides)</label>' : ""}
-      ${hz ? '<label><input type="checkbox"> ERG kit, spill containment on-board</label>' : ""}
-      ${csd.constraints.some(c=>c.type==="LiftgateRequirement") ? '<label><input type="checkbox"> Liftgate tested, hydraulic fluid OK</label>' : ""}
-      <label><input type="checkbox"> Route reviewed with dispatcher</label>
-    </div>
-  </div>
-
-  <div class="sigblock">
-    <div>
-      <div style="height:36px;"></div>
-      <div class="sigline">Driver signature · Date</div>
-    </div>
-    <div>
-      <div style="height:36px;"></div>
-      <div class="sigline">Dispatcher signature · Date</div>
-    </div>
-  </div>
-
-  <!-- Appendix: compliance audit trail -->
-  <div class="pagebreak"></div>
-  <h2>Compliance Audit Trail</h2>
-  <p style="font-size:10px;color:#333;">Each constraint below was extracted from the source document
-  and enforced during route optimization. Retain for chargeback dispute and DOT audit support.</p>
-  <table>
-    <thead><tr><th>Constraint</th><th>Category</th><th>Source document span</th><th>Conf.</th></tr></thead>
-    <tbody>${auditRows}</tbody>
-  </table>
-
-  ${mabdRows ? `
-    <h2>Chargeback exposure — MABD</h2>
-    <table>
-      <thead><tr><th>Stop</th><th>MABD</th><th>Rate</th><th>Cap</th></tr></thead>
-      <tbody>${mabdRows}</tbody>
-    </table>
-  ` : ""}
-
-  <footer>
-    Generated by LLM Route Optimization Prototype · Manifest ${manifestId}<br>
-    This document is a demonstration artifact. In production, distribute only after dispatcher certification.
-  </footer>
 </div>
-
-<script>
-  // Auto-invoke print dialog once rendered, but don't block close.
-  window.addEventListener("load", () => setTimeout(() => window.print(), 300));
-</script>
+<script>window.addEventListener("load", () => setTimeout(() => window.print(), 300));</script>
 </body></html>`;
 }
 
 function openManifest() {
-  const html = buildManifestHtml();
   const w = window.open("", "_blank");
-  if (!w) {
-    alert("Popup blocked — allow popups for this site to view the manifest.");
-    return;
-  }
+  if (!w) { alert("Popup blocked"); return; }
   w.document.open();
-  w.document.write(html);
+  w.document.write(buildManifestHtml());
   w.document.close();
 }
 

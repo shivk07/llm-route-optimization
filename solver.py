@@ -1,24 +1,13 @@
 """
-Stage 5 — Multi-objective VRP solver using Google OR-Tools.
+Stage 5 - Multi-objective VRP solver using Google OR-Tools.
 
-Scope choices:
-  - Single-vehicle routing for the demo (one load / one driver). Capacitated
-    multi-vehicle multi-depot is a straightforward extension of the same
-    code path.
-  - Weighted-sum scalarization (§5.3 default mode). NSGA-III Pareto front
-    generation is out of scope for the single-session prototype; instead
-    we approximate a Pareto frontier by re-solving with perturbed weight
-    vectors ("time-first", "cost-first", "ESG-first").
-  - Hard constraints enforced via OR-Tools time windows and vehicle filtering.
-    Objectives enter through arc and stop cost callbacks.
-
-Inputs:
-  csd:     Constraint Specification Document (from hco.build_csd)
-  weights: dict of the six objective weights, normalized to 1.0
-
-Outputs:
-  route:   ordered list of stop_ids
-  metrics: per-objective scores + chargeback estimate + compliance audit
+Features:
+  - Weight-aware vehicle selection driven by the profile's objective weights
+  - Hard regulatory constraints (HOS driving cap, hazmat zone exclusion)
+  - Time dimension with MABD and appointment-window enforcement
+  - Driver labor + detention cost model (on-duty vs off-duty wait split)
+  - Load utilization tracking with opportunity cost for unused capacity
+  - Portfolio solve: one route per retailer profile
 """
 
 from __future__ import annotations
@@ -30,40 +19,24 @@ from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 import geography
 
 
-DAY_START = datetime.fromisoformat("2026-04-20T14:00:00-05:00")  # dispatch time
-HORIZON_MIN = 48 * 60  # 48 hours in minutes
+DAY_START = datetime.fromisoformat("2026-04-20T14:00:00-05:00")
+HORIZON_MIN = 48 * 60
 
-# Driver labor cost model.
-#   DRIVER_HOURLY_WAGE         : all-in driver rate including benefits/overhead.
-#   ON_DUTY_WAIT_THRESHOLD_MIN : waits longer than this are assumed to be
-#                                off-duty sleeper rest and NOT charged as labor.
-#                                Two hours is a common threshold — shorter waits
-#                                are on-duty dock time, longer waits imply rest.
-#   DETENTION_FREE_MIN         : industry-standard free detention window.
-#   DETENTION_RATE_PER_HOUR    : demurrage rate charged after the free window.
 DRIVER_HOURLY_WAGE = 28.00
 ON_DUTY_WAIT_THRESHOLD_MIN = 120
 DETENTION_FREE_MIN = 120
 DETENTION_RATE_PER_HOUR = 75.00
 
 
-# ---------- Vehicle selection ----------
-def required_equipment(csd: dict) -> dict:
-    """Walk the constraints and decide what vehicle capabilities are required."""
-    req = {
-        "reefer": False, "heated": False, "liftgate": False,
-        "hazmat": False, "urban": False,
-    }
+# ---------- Equipment & load helpers ----------
+def required_equipment(csd):
+    req = {"reefer": False, "heated": False, "liftgate": False,
+           "hazmat": False, "urban": False}
     for c in csd["constraints"]:
-        if c["type"] == "ColdChainSpec":
-            req["reefer"] = True
-        if c["type"] == "KeepFromFreezing":
-            req["heated"] = True
-        if c["type"] == "LiftgateRequirement":
-            req["liftgate"] = True
-        if c["type"] == "HazmatRestriction":
-            req["hazmat"] = True
-    # Urban requirement comes from the stop metadata itself
+        if c["type"] == "ColdChainSpec": req["reefer"] = True
+        if c["type"] == "KeepFromFreezing": req["heated"] = True
+        if c["type"] == "LiftgateRequirement": req["liftgate"] = True
+        if c["type"] == "HazmatRestriction": req["hazmat"] = True
     for sid in csd["stop_ids"]:
         s = geography.STOP_BY_ID.get(sid)
         if s and s.urban_access:
@@ -71,48 +44,87 @@ def required_equipment(csd: dict) -> dict:
     return req
 
 
-def pick_vehicle(csd: dict) -> geography.VehicleClass:
+def total_load(csd):
+    pallets = 0
+    cube = 0.0
+    weight = 0.0
+    by_stop = {}
+    for c in csd["constraints"]:
+        if c["type"] == "LoadManifest":
+            f = c["fields"]
+            pallets += int(f.get("pallet_count", 0))
+            cube += float(f.get("cube_cuft", 0))
+            weight += float(f.get("weight_lb", 0))
+            by_stop[f.get("stop_id", "")] = f
+    return {"pallets": pallets, "cube_cuft": cube,
+            "weight_lb": weight, "by_stop": by_stop}
+
+
+def pick_vehicle(csd, weights=None):
+    """Weight-aware vehicle selection from equipment- and load-feasible set."""
+    if weights is None:
+        weights = {}
     req = required_equipment(csd)
+    load = total_load(csd)
+
+    def equipment_ok(v):
+        if req["reefer"] and not v.has_reefer: return False
+        if req["heated"] and not v.has_heated_trailer: return False
+        if req["liftgate"] and not v.has_liftgate: return False
+        if req["hazmat"] and not v.hazmat_certified: return False
+        # urban is a scoring preference, not hard requirement
+        return True
+
+    candidates = []
     for v in geography.VEHICLES:
-        if req["reefer"] and not v.has_reefer:
-            continue
-        if req["heated"] and not v.has_heated_trailer:
-            continue
-        if req["liftgate"] and not v.has_liftgate:
-            continue
-        if req["hazmat"] and not v.hazmat_certified:
-            continue
-        # If urban required, the vehicle must be urban-capable. If not required,
-        # we still prefer a larger vehicle for fuel efficiency per-pound.
-        if req["urban"] and not v.urban_capable:
-            continue
-        return v
-    # Fallback: return the first vehicle and note in caller.
-    return geography.VEHICLES[0]
+        if not equipment_ok(v): continue
+        if load["pallets"] > v.pallet_capacity: continue
+        if load["weight_lb"] > v.payload_capacity_lb: continue
+        candidates.append(v)
+
+    if not candidates:
+        # Fall back to equipment-only filter if no vehicle fits the load.
+        for v in geography.VEHICLES:
+            if equipment_ok(v): return v
+        return geography.VEHICLES[0]
+
+    max_pal = max(v.pallet_capacity for v in candidates)
+    max_mpg = max(v.fuel_mpg for v in candidates)
+    max_co2 = max(v.co2_g_per_mile for v in candidates)
+    max_fixed = max(v.fixed_cost for v in candidates)
+
+    w_util = float(weights.get("load_utilization", 0))
+    w_fuel = float(weights.get("fuel_cost", 0))
+    w_carbon = float(weights.get("carbon", 0))
+    w_access = float(weights.get("accessorial", 0))
+
+    def score(v):
+        util = load["pallets"] / v.pallet_capacity if v.pallet_capacity else 0
+        util_term = (1.0 - util) * w_util
+        fuel_term = (1.0 - v.fuel_mpg / max_mpg) * w_fuel
+        carbon_term = (v.co2_g_per_mile / max_co2) * w_carbon
+        access_term = (v.fixed_cost / max_fixed) * w_access
+        size_bias = v.pallet_capacity / max_pal * 0.02
+        urban_term = 0.3 if (req["urban"] and not v.urban_capable) else 0.0
+        return util_term + fuel_term + carbon_term + access_term + size_bias + urban_term
+
+    return min(candidates, key=score)
 
 
-# ---------- Hazmat-aware graph filtering ----------
-def apply_hazmat_exclusions(csd: dict, stop_ids: list[str]) -> list[str]:
-    """Drop hazmat-prohibited stops if there is a HazmatRestriction in effect."""
+def apply_hazmat_exclusions(csd, stop_ids):
     has_hazmat = any(c["type"] == "HazmatRestriction" for c in csd["constraints"])
     if not has_hazmat:
         return stop_ids
-    kept: list[str] = []
+    kept = []
     for sid in stop_ids:
         s = geography.STOP_BY_ID.get(sid)
         if s and s.hazmat_prohibited:
-            # Route cannot include this stop under hazmat rules; warn in metrics.
             continue
         kept.append(sid)
     return kept
 
 
-# ---------- Time windows from MABD / Appointment ----------
-def stop_time_window(csd: dict, stop_id: str) -> tuple[int, int]:
-    """
-    Compute (earliest_min, latest_min) for a stop, measured in minutes from DAY_START.
-    Appointment windows take precedence; otherwise MABD provides the upper bound.
-    """
+def stop_time_window(csd, stop_id):
     earliest, latest = 0, HORIZON_MIN
     for c in csd["constraints"]:
         f = c["fields"]
@@ -133,8 +145,7 @@ def stop_time_window(csd: dict, stop_id: str) -> tuple[int, int]:
     return max(0, earliest), max(earliest + 1, latest)
 
 
-def service_time_minutes(csd: dict, stop_id: str) -> int:
-    """Base 15 min dwell + liftgate/lumper additions."""
+def service_time_minutes(csd, stop_id):
     base = 15
     for c in csd["constraints"]:
         f = c["fields"]
@@ -146,76 +157,53 @@ def service_time_minutes(csd: dict, stop_id: str) -> int:
 
 
 # ---------- Main solve ----------
-def solve(csd: dict, weights: dict) -> dict:
-    """
-    weights: dict with keys
-      transit_time, fuel_cost, carbon, chargeback, accessorial, load_utilization
-      expected to sum to ~1.0
-    """
-    # 1. Pick vehicle and filter hazmat-excluded stops
-    vehicle = pick_vehicle(csd)
+def solve(csd, weights):
+    vehicle = pick_vehicle(csd, weights)
     stop_ids = apply_hazmat_exclusions(csd, csd["stop_ids"])
     assert stop_ids[0] == "DEPOT", "First stop must be the depot"
+    load = total_load(csd)
 
     matrices = geography.build_matrices(stop_ids)
     n = len(stop_ids)
 
-    # 2. Build the OR-Tools routing model
-    manager = pywrapcp.RoutingIndexManager(n, 1, 0)  # 1 vehicle, depot index 0
+    manager = pywrapcp.RoutingIndexManager(n, 1, 0)
     routing = pywrapcp.RoutingModel(manager)
 
-    # Per-arc scalarized cost: we blend fuel ($/mi), carbon (g/mi), and
-    # transit time (min) into a single integer cost for OR-Tools.
-    w_time = weights.get("transit_time", 0.3)
-    w_fuel = weights.get("fuel_cost", 0.2)
-    w_carbon = weights.get("carbon", 0.15)
-    w_charge = weights.get("chargeback", 0.2)
-    w_access = weights.get("accessorial", 0.1)
-    w_util = weights.get("load_utilization", 0.05)
+    w_time = float(weights.get("transit_time", 0.3))
+    w_fuel = float(weights.get("fuel_cost", 0.2))
+    w_carbon = float(weights.get("carbon", 0.15))
 
-    # Scaling: OR-Tools wants integer costs, so multiply by 100 and round.
-    # Driver labor is now charged for travel PLUS service time at the destination
-    # stop (liftgate dwell, lumper wait, inside delivery). Appointment-window
-    # wait is captured post-solve from the time dimension.
     def arc_cost(from_idx, to_idx):
-        a, b = manager.IndexToNode(from_idx), manager.IndexToNode(to_idx)
+        a = manager.IndexToNode(from_idx)
+        b = manager.IndexToNode(to_idx)
         miles = matrices["distance_miles"][a][b]
         travel_mins = matrices["time_minutes"][a][b]
         service_mins = service_time_minutes(csd, stop_ids[b]) if b != 0 else 0
         driver_mins = travel_mins + service_mins
-
-        fuel_cost = (miles / max(vehicle.fuel_mpg, 0.1)) * 4.20   # $4.20/gal
+        fuel_cost = (miles / max(vehicle.fuel_mpg, 0.1)) * 4.20
         fuel_cost += miles * vehicle.variable_cost_per_mile * 0.15
-        carbon_cost_usd = miles * (vehicle.co2_g_per_mile / 1000) * 0.05  # $50/ton CO2
+        carbon_cost_usd = miles * (vehicle.co2_g_per_mile / 1000) * 0.05
         driver_cost_usd = driver_mins * (DRIVER_HOURLY_WAGE / 60.0)
-        # Retain a per-minute travel-only "time cost" to keep the w_time weight
-        # meaningful — this is the transit-time-minimization signal.
         time_cost_usd = travel_mins * 0.90
-
-        scalar = (
-            w_time * (time_cost_usd + driver_cost_usd)
-            + w_fuel * fuel_cost
-            + w_carbon * carbon_cost_usd
-        )
+        scalar = (w_time * (time_cost_usd + driver_cost_usd)
+                  + w_fuel * fuel_cost
+                  + w_carbon * carbon_cost_usd)
         return int(round(scalar * 100))
 
     transit_cb = routing.RegisterTransitCallback(arc_cost)
     routing.SetArcCostEvaluatorOfAllVehicles(transit_cb)
 
-    # 3. Time dimension for MABD / appointments / HOS
     def time_cb(from_idx, to_idx):
-        a, b = manager.IndexToNode(from_idx), manager.IndexToNode(to_idx)
+        a = manager.IndexToNode(from_idx)
+        b = manager.IndexToNode(to_idx)
         travel = matrices["time_minutes"][a][b]
         service = service_time_minutes(csd, stop_ids[a]) if a != 0 else 0
         return travel + service
 
     time_cb_idx = routing.RegisterTransitCallback(time_cb)
-    routing.AddDimension(
-        time_cb_idx, 120, HORIZON_MIN, False, "Time",
-    )
+    routing.AddDimension(time_cb_idx, 120, HORIZON_MIN, False, "Time")
     time_dim = routing.GetDimensionOrDie("Time")
 
-    # Apply per-stop time windows
     for node_idx, sid in enumerate(stop_ids):
         if node_idx == 0:
             time_dim.CumulVar(routing.Start(0)).SetRange(0, HORIZON_MIN)
@@ -223,12 +211,6 @@ def solve(csd: dict, weights: dict) -> dict:
         earliest, latest = stop_time_window(csd, sid)
         time_dim.CumulVar(manager.NodeToIndex(node_idx)).SetRange(earliest, latest)
 
-    # HOS enforcement — 49 CFR 395 caps DRIVING time, not total elapsed time.
-    # Overnight sleeper-berth rest is allowed between shifts, so we accumulate
-    # travel minutes only (not service, not wait) into a separate dimension and
-    # cap *that* at the HOS driving limit. The main time dimension's end cumul
-    # stays unconstrained up to the 48-hour horizon so next-day MABDs are
-    # reachable via an implicit sleeper break.
     hos_hours = 11
     for c in csd["constraints"]:
         if c["type"] == "HOSLimit":
@@ -236,19 +218,13 @@ def solve(csd: dict, weights: dict) -> dict:
     time_dim.SetGlobalSpanCostCoefficient(0)
 
     def drive_cb(from_idx, to_idx):
-        a, b = manager.IndexToNode(from_idx), manager.IndexToNode(to_idx)
+        a = manager.IndexToNode(from_idx)
+        b = manager.IndexToNode(to_idx)
         return matrices["time_minutes"][a][b]
 
     drive_cb_idx = routing.RegisterTransitCallback(drive_cb)
-    routing.AddDimension(
-        drive_cb_idx,
-        0,                 # no slack on driving accumulator
-        hos_hours * 60,    # total driving minutes must stay ≤ HOS cap
-        True,              # start the driving counter at 0
-        "Drive",
-    )
+    routing.AddDimension(drive_cb_idx, 0, hos_hours * 60, True, "Drive")
 
-    # 4. Search parameters
     search = pywrapcp.DefaultRoutingSearchParameters()
     search.first_solution_strategy = routing_enums_pb2.FirstSolutionStrategy.PATH_CHEAPEST_ARC
     search.local_search_metaheuristic = routing_enums_pb2.LocalSearchMetaheuristic.GUIDED_LOCAL_SEARCH
@@ -257,11 +233,12 @@ def solve(csd: dict, weights: dict) -> dict:
     solution = routing.SolveWithParameters(search)
 
     if solution is None:
-        return {"feasible": False, "reason": "No feasible solution under given constraints.",
-                "vehicle": vehicle.id, "stop_ids_considered": stop_ids}
+        return {"feasible": False,
+                "reason": "No feasible solution under given constraints.",
+                "vehicle": vehicle.id,
+                "stop_ids_considered": stop_ids}
 
-    # 5. Walk the solution and compute per-objective metrics
-    route_nodes: list[int] = []
+    route_nodes = []
     idx = routing.Start(0)
     while not routing.IsEnd(idx):
         route_nodes.append(manager.IndexToNode(idx))
@@ -277,21 +254,16 @@ def solve(csd: dict, weights: dict) -> dict:
 
     route = [stop_ids[n] for n in route_nodes]
 
-    # Read arrival times directly from OR-Tools' time dimension so we capture
-    # any wait time inserted to respect appointment windows (e.g. overnight
-    # sleeper rest before a 06:30 appointment 17 hours after dispatch).
-    arrival_times: dict[str, int] = {}
+    arrival_times = {}
     idx = routing.Start(0)
     while not routing.IsEnd(idx):
         node = manager.IndexToNode(idx)
         arrival_times[stop_ids[node]] = solution.Value(time_dim.CumulVar(idx))
         idx = solution.Value(routing.NextVar(idx))
-    # Final depot arrival
     end_node = manager.IndexToNode(idx)
     arrival_times[stop_ids[end_node] + "__end"] = solution.Value(time_dim.CumulVar(idx))
 
     chargeback_total = 0.0
-
     for c in csd["constraints"]:
         if c["type"] != "MABD":
             continue
@@ -305,7 +277,6 @@ def solve(csd: dict, weights: dict) -> dict:
             cap = float(c["fields"].get("chargeback_cap", 0)) or float("inf")
             chargeback_total += min(rate * hours_late, cap)
 
-    # Accessorial cost
     accessorial = 0.0
     for c in csd["constraints"]:
         if c["type"] == "LumperService" and c["fields"].get("stop_id") in route:
@@ -313,40 +284,33 @@ def solve(csd: dict, weights: dict) -> dict:
         if c["type"] == "LiftgateRequirement":
             for sid in c["fields"].get("stop_ids", []):
                 if sid in route:
-                    accessorial += 45.0  # flat liftgate service fee per stop
+                    accessorial += 45.0
 
     fuel_gal = total_miles / max(vehicle.fuel_mpg, 0.1)
     fuel_cost = fuel_gal * 4.20 + total_miles * vehicle.variable_cost_per_mile
     co2_kg = total_miles * vehicle.co2_g_per_mile / 1000.0
 
-    # ---- Driver labor accounting ----
-    # For each visited stop we compute the wait time OR-Tools inserted
-    # (CumulVar at the stop minus the arrival time implied by pure travel + prior
-    # service). Short waits (<= ON_DUTY_WAIT_THRESHOLD_MIN) are on-duty driver
-    # pay; longer waits are treated as off-duty sleeper rest and NOT charged.
+    # Driver labor (drive + service + on-duty wait, with off-duty split).
     drive_minutes = int(total_minutes)
     service_minutes = 0
     onduty_wait_minutes = 0
     offduty_rest_minutes = 0
     detention_usd = 0.0
-    per_stop_wait: list[dict] = []
+    per_stop_wait = []
 
-    # Start the implied counter at the solver's chosen dispatch time — if the
-    # solver delayed departure to avoid waiting, waits should be measured
-    # against the actual departure, not minute zero.
     implied_cum = solution.Value(time_dim.CumulVar(routing.Start(0)))
     for i, node in enumerate(route_nodes):
         sid = stop_ids[node]
-        # Service at this stop (0 at depot start)
         stop_service = 0
         if i > 0 and node != 0:
             stop_service = service_time_minutes(csd, sid)
         service_minutes += stop_service
 
-        actual_arrival = arrival_times.get(sid) if i < len(route_nodes) - 1 \
-                         else arrival_times.get(sid + "__end")
+        if i < len(route_nodes) - 1:
+            actual_arrival = arrival_times.get(sid)
+        else:
+            actual_arrival = arrival_times.get(sid + "__end")
         if actual_arrival is None:
-            # For the final depot end, fall back to implied_cum
             actual_arrival = implied_cum
 
         wait = max(0, actual_arrival - implied_cum)
@@ -355,7 +319,6 @@ def solve(csd: dict, weights: dict) -> dict:
         onduty_wait_minutes += onduty
         offduty_rest_minutes += offduty
 
-        # Detention exposure per stop (time at dock past the free window)
         dock_time = stop_service + onduty
         if dock_time > DETENTION_FREE_MIN and i > 0 and node != 0:
             detention_usd += ((dock_time - DETENTION_FREE_MIN) / 60.0
@@ -369,16 +332,20 @@ def solve(csd: dict, weights: dict) -> dict:
             "service_min": stop_service,
         })
 
-        # Advance implied cumulative: service at this stop, then travel to next.
         implied_cum = actual_arrival + stop_service
         if i < len(route_nodes) - 1:
             implied_cum += matrices["time_minutes"][node][route_nodes[i + 1]]
 
     onduty_minutes = drive_minutes + service_minutes + onduty_wait_minutes
     driver_labor_usd = onduty_minutes * (DRIVER_HOURLY_WAGE / 60.0)
-
-    # Roll detention into accessorial — it's a per-stop dwell fee, same bucket.
     accessorial += detention_usd
+
+    # Load utilization
+    pal_util = (load["pallets"] / vehicle.pallet_capacity) if vehicle.pallet_capacity else 0.0
+    cube_util = (load["cube_cuft"] / vehicle.cube_capacity_cuft) if vehicle.cube_capacity_cuft else 0.0
+    weight_util = (load["weight_lb"] / vehicle.payload_capacity_lb) if vehicle.payload_capacity_lb else 0.0
+    unused_pallets = max(0, vehicle.pallet_capacity - load["pallets"])
+    opportunity_cost_usd = unused_pallets * 55.0
 
     compliance_audit = []
     for c in csd["constraints"]:
@@ -388,11 +355,16 @@ def solve(csd: dict, weights: dict) -> dict:
             "source_span": c.get("source_span", ""),
         })
 
+    total_cost = (fuel_cost + driver_labor_usd + accessorial
+                  + chargeback_total + opportunity_cost_usd)
+
     return {
         "feasible": True,
         "vehicle": {
             "id": vehicle.id, "name": vehicle.name,
             "gvw_lb": vehicle.gvw_lb, "urban_capable": vehicle.urban_capable,
+            "pallet_capacity": vehicle.pallet_capacity,
+            "cube_capacity_cuft": vehicle.cube_capacity_cuft,
         },
         "route": route,
         "arrival_times_min": arrival_times,
@@ -415,25 +387,31 @@ def solve(csd: dict, weights: dict) -> dict:
             },
             "detention_usd": round(detention_usd, 2),
             "per_stop_wait": per_stop_wait,
-            "total_cost_usd": round(
-                fuel_cost + driver_labor_usd + accessorial + chargeback_total, 2
-            ),
+            "utilization": {
+                "pallets_loaded": load["pallets"],
+                "pallet_capacity": vehicle.pallet_capacity,
+                "pallet_util_pct": round(pal_util * 100, 1),
+                "cube_util_pct": round(cube_util * 100, 1),
+                "weight_util_pct": round(weight_util * 100, 1),
+                "unused_pallet_positions": unused_pallets,
+                "opportunity_cost_usd": round(opportunity_cost_usd, 2),
+            },
+            "total_cost_usd": round(total_cost, 2),
         },
         "compliance_audit": compliance_audit,
         "weights_used": weights,
     }
 
 
-def solve_scenarios(csd: dict, blended_weights: dict) -> list[dict]:
-    """Return the primary solution plus three alternatives with perturbed weights."""
+def solve_scenarios(csd, blended_weights):
     runs = [
         ("primary", blended_weights),
         ("time_first", {"transit_time": 0.55, "fuel_cost": 0.15, "carbon": 0.05,
-                         "chargeback": 0.20, "accessorial": 0.03, "load_utilization": 0.02}),
+                        "chargeback": 0.20, "accessorial": 0.03, "load_utilization": 0.02}),
         ("cost_first", {"transit_time": 0.15, "fuel_cost": 0.45, "carbon": 0.05,
-                         "chargeback": 0.15, "accessorial": 0.15, "load_utilization": 0.05}),
+                        "chargeback": 0.15, "accessorial": 0.15, "load_utilization": 0.05}),
         ("esg_first", {"transit_time": 0.15, "fuel_cost": 0.15, "carbon": 0.45,
-                        "chargeback": 0.15, "accessorial": 0.05, "load_utilization": 0.05}),
+                       "chargeback": 0.15, "accessorial": 0.05, "load_utilization": 0.05}),
     ]
     out = []
     for label, w in runs:
@@ -441,3 +419,20 @@ def solve_scenarios(csd: dict, blended_weights: dict) -> list[dict]:
         result["label"] = label
         out.append(result)
     return out
+
+
+def solve_portfolio(csd, profiles):
+    """Run solver once per retailer profile; return enriched portfolio."""
+    portfolio = []
+    for profile in profiles:
+        result = solve(csd, profile["weights"])
+        portfolio.append({
+            "profile_id": profile["id"],
+            "profile_name": profile["name"],
+            "profile_icon": profile.get("icon", ""),
+            "profile_summary": profile.get("summary", ""),
+            "profile_rationale": profile.get("rationale", ""),
+            "weights": profile["weights"],
+            "result": result,
+        })
+    return portfolio
