@@ -41,6 +41,11 @@ function pillClass(category) {
   }[category] || "pill";
 }
 
+function currentBackend() {
+  const el = document.getElementById("solverBackend");
+  return el ? el.value : "routing";
+}
+
 async function api(path, body) {
   const opts = body ? {
     method: "POST",
@@ -182,6 +187,8 @@ async function loadDocument(scenarioId) {
   document.getElementById("profileDetail").innerHTML = "";
   document.getElementById("tenderPanel").innerHTML = "";
   document.getElementById("printManifest").classList.add("hidden");
+  document.getElementById("paretoFront").innerHTML =
+    `<p class="text-xs text-slate-500">Pick the Hybrid (CP-SAT + NSGA-III) solver engine and run a solve to see the non-dominated route options.</p>`;
 }
 
 async function runFullPipeline() {
@@ -204,7 +211,7 @@ async function runFullPipeline() {
 
   btn.textContent = "Solving portfolio (7 profiles)...";
   document.getElementById("portfolioStatus").textContent = "Running solver once per profile...";
-  const port = await api("/api/solve_portfolio", { csd });
+  const port = await api("/api/solve_portfolio", { csd, backend: currentBackend() });
   state.currentPortfolio = port.portfolio;
   renderPortfolio(port.portfolio);
 
@@ -214,9 +221,14 @@ async function runFullPipeline() {
 async function resolveOnly() {
   if (!state.currentCSD) return;
   const { blended } = collectWeights();
-  const res = await api("/api/solve", { csd: state.currentCSD, weights: blended });
+  const res = await api("/api/solve", { csd: state.currentCSD, weights: blended, backend: currentBackend() });
   state.currentRuns = res.runs;
   renderRuns(res.runs);
+  renderParetoFront((res.runs && res.runs[0] && res.runs[0].pareto_front) || null,
+                    res.backend);
+  if (res.backend) {
+    document.getElementById("weightSummary").textContent += `  -  solved by ${res.backend}.py`;
+  }
 }
 
 function renderExtraction(extraction) {
@@ -288,6 +300,295 @@ function renderRuns(runs) {
   }
 }
 
+const PARETO_OBJ_LABELS = [
+  ["transit_time",     "Transit",      v => `${Math.round(v)} min`],
+  ["fuel_cost",        "Fuel",         v => `$${v.toFixed(2)}`],
+  ["carbon",           "CO₂",          v => `${v.toFixed(1)} kg`],
+  ["chargeback",       "Chargeback",   v => `$${v.toFixed(2)}`],
+  ["accessorial",      "Accessorial",  v => `$${v.toFixed(2)}`],
+  ["load_utilization", "Unused-cap",   v => `$${v.toFixed(2)}`],
+];
+
+let _paretoOutsideClick = null;
+
+function renderParetoFront(points, backendName) {
+  const wrap = document.getElementById("paretoFront");
+  if (!wrap) return;
+
+  if (_paretoOutsideClick) {
+    document.removeEventListener("click", _paretoOutsideClick);
+    _paretoOutsideClick = null;
+  }
+
+  if (!points || points.length === 0) {
+    const isHybrid = (backendName || "").indexOf("hybrid") >= 0;
+    wrap.innerHTML = `<p class="text-xs text-slate-500">${
+      isHybrid
+        ? "No feasible Pareto front for this scenario / weight mix."
+        : "The Pareto front is only produced by the Hybrid (CP-SAT + NSGA-III) solver engine. Switch the solver engine and re-solve."
+    }</p>`;
+    return;
+  }
+
+  const W = 660, H = 320, pad = { l: 64, r: 18, t: 14, b: 46 };
+  const xVal = p => (p.route_elapsed_minutes != null
+                     ? p.route_elapsed_minutes : p.objectives.transit_time);
+  const yVal = p => (p.total_cost_usd != null ? p.total_cost_usd : 0);
+  const xs = points.map(xVal), ys = points.map(yVal);
+  let xMin = Math.min(...xs), xMax = Math.max(...xs);
+  let yMin = Math.min(...ys), yMax = Math.max(...ys);
+  if (xMin === xMax) { xMin -= 1; xMax += 1; }
+  if (yMin === yMax) { yMin -= 1; yMax += 1; }
+  const sx = v => pad.l + ((v - xMin) / (xMax - xMin)) * (W - pad.l - pad.r);
+  const sy = v => H - pad.b - ((v - yMin) / (yMax - yMin)) * (H - pad.t - pad.b);
+
+  const shortTip = p => [
+    p.vehicle,
+    `Total cost: $${p.total_cost_usd}`,
+    `Elapsed: ${Math.round(xVal(p))} min   Miles: ${p.total_miles}`,
+    PARETO_OBJ_LABELS.map(([k, lbl, fmt]) => `${lbl} ${fmt(p.objectives[k])}`).join("   "),
+    `Route: ${p.route.join(" → ")}`,
+    "",
+    "(click for details)",
+  ].join("\n");
+
+  const dots = points.map((p, i) => {
+    const x = sx(xVal(p)), y = sy(yVal(p));
+    const vis = p.selected
+      ? `<circle cx="${x}" cy="${y}" r="9" fill="none" stroke="#0f766e" stroke-width="2" pointer-events="none"/>
+         <circle cx="${x}" cy="${y}" r="5" fill="#0f766e" pointer-events="none"/>`
+      : `<circle cx="${x}" cy="${y}" r="4.5" fill="#94a3b8" stroke="#fff" stroke-width="1" pointer-events="none"/>`;
+    return `${vis}<circle cx="${x}" cy="${y}" r="12" fill="transparent" data-i="${i}"
+      style="cursor:pointer"><title>${esc(shortTip(p))}</title></circle>`;
+  }).join("");
+
+  const midX = (pad.l + W - pad.r) / 2;
+  const midY = (pad.t + H - pad.b) / 2;
+
+  const tableRows = points.map((p, i) => {
+    const objCells = PARETO_OBJ_LABELS.map(([k, , fmt]) =>
+      `<td class="text-right p-1.5 border-b whitespace-nowrap">${fmt(p.objectives[k])}</td>`).join("");
+    return `
+      <tr data-i="${i}" class="pareto-row cursor-pointer ${p.selected ? "selected" : ""}">
+        <td class="p-1.5 border-b text-center">${
+          p.selected ? '<span class="text-teal-700 font-semibold">&#9711;</span>'
+                      : '<span class="inline-block w-2 h-2 rounded-full bg-slate-400"></span>'}</td>
+        <td class="p-1.5 border-b whitespace-nowrap">${esc(p.vehicle)}</td>
+        <td class="p-1.5 border-b text-slate-500 max-w-[220px] truncate" title="${esc(p.route.join(" → "))}">${esc(p.route.join(" → "))}</td>
+        <td class="text-right p-1.5 border-b">${p.total_miles}</td>
+        <td class="text-right p-1.5 border-b">${Math.round(xVal(p))}</td>
+        ${objCells}
+        <td class="text-right p-1.5 border-b font-semibold">$${p.total_cost_usd}</td>
+      </tr>`;
+  }).join("");
+
+  wrap.innerHTML = `
+    <div class="text-xs text-slate-600 mb-1">
+      ${points.length} route${points.length > 1 ? "s" : ""} on the front -
+      <span class="inline-block w-2 h-2 rounded-full bg-slate-400 align-middle"></span> option,
+      <span class="text-teal-700 font-semibold">&#9711;</span> chosen for current weights.
+      Click a point or table row for full details.
+    </div>
+    <div id="paretoPlot" style="position:relative">
+      <svg viewBox="0 0 ${W} ${H}" class="w-full border rounded bg-white" style="max-height:340px">
+        <line x1="${pad.l}" y1="${H - pad.b}" x2="${W - pad.r}" y2="${H - pad.b}" stroke="#cbd5e1"/>
+        <line x1="${pad.l}" y1="${pad.t}" x2="${pad.l}" y2="${H - pad.b}" stroke="#cbd5e1"/>
+        <text x="${pad.l}" y="${H - pad.b + 16}" font-size="10" fill="#64748b">${Math.round(xMin)}m</text>
+        <text x="${W - pad.r}" y="${H - pad.b + 16}" font-size="10" fill="#64748b" text-anchor="end">${Math.round(xMax)}m</text>
+        <text x="${midX}" y="${H - 8}" font-size="11" fill="#475569" text-anchor="middle">Transit time (elapsed minutes)</text>
+        <text x="${pad.l - 8}" y="${H - pad.b}" font-size="10" fill="#64748b" text-anchor="end">$${Math.round(yMin)}</text>
+        <text x="${pad.l - 8}" y="${pad.t + 8}" font-size="10" fill="#64748b" text-anchor="end">$${Math.round(yMax)}</text>
+        <text x="16" y="${midY}" font-size="11" fill="#475569" text-anchor="middle"
+              transform="rotate(-90 16 ${midY})">Total cost (USD)</text>
+        ${dots}
+      </svg>
+      <div id="paretoTip" style="position:absolute;display:none;background:#fff;border:1px solid #cbd5e1;
+        border-radius:6px;box-shadow:0 4px 14px rgba(0,0,0,.12);padding:8px 10px;font-size:11px;
+        line-height:1.35;max-width:270px;z-index:20"></div>
+    </div>
+    <div class="mt-3 overflow-x-auto">
+      <table class="w-full text-xs border-collapse">
+        <thead class="bg-slate-100">
+          <tr>
+            <th class="p-1.5 border-b"></th>
+            <th class="text-left p-1.5 border-b">Vehicle</th>
+            <th class="text-left p-1.5 border-b">Route</th>
+            <th class="text-right p-1.5 border-b">Miles</th>
+            <th class="text-right p-1.5 border-b">Elapsed min</th>
+            ${PARETO_OBJ_LABELS.map(([, lbl]) => `<th class="text-right p-1.5 border-b">${lbl}</th>`).join("")}
+            <th class="text-right p-1.5 border-b">Total $</th>
+          </tr>
+        </thead>
+        <tbody>${tableRows}</tbody>
+      </table>
+    </div>
+    <style>
+      .pareto-row:hover { background: #f1f5f9; }
+      .pareto-row.selected { background: #ccfbf1; }
+    </style>`;
+
+  const plot = wrap.querySelector("#paretoPlot");
+  const svg = plot.querySelector("svg");
+  const tip = plot.querySelector("#paretoTip");
+  let openIdx = null;
+
+  function tipHtml(p) {
+    const rows = PARETO_OBJ_LABELS.map(([k, lbl, fmt]) =>
+      `<tr><td class="pr-3 text-slate-500">${lbl}</td>
+       <td class="text-right font-medium">${fmt(p.objectives[k])}</td></tr>`).join("");
+    return `
+      <div class="flex justify-between items-start gap-3">
+        <div class="font-semibold">${esc(p.vehicle)}${
+          p.selected ? ' <span class="text-teal-700">(chosen)</span>' : ""}</div>
+        <button data-close class="text-slate-400 hover:text-slate-700 leading-none text-base">&times;</button>
+      </div>
+      <div class="text-slate-500 mt-0.5">Total $${p.total_cost_usd} &middot; ${
+        Math.round(xVal(p))} min &middot; ${p.total_miles} mi</div>
+      <table class="mt-1"><tbody>${rows}</tbody></table>
+      <div class="mt-1 text-slate-500">Route</div>
+      <div class="break-words">${esc(p.route.join(" → "))}</div>`;
+  }
+
+  function hideTip() { tip.style.display = "none"; openIdx = null; }
+
+  function showTip(i) {
+    const p = points[i];
+    tip.innerHTML = tipHtml(p);
+    tip.style.display = "block";
+    const r = svg.getBoundingClientRect();
+    const px = sx(xVal(p)) * (r.width / W);
+    const py = sy(yVal(p)) * (r.height / H);
+    let left = px + 14, top = py + 14;
+    if (left + tip.offsetWidth > r.width) left = Math.max(4, px - tip.offsetWidth - 14);
+    if (top + tip.offsetHeight > r.height) top = Math.max(4, py - tip.offsetHeight - 14);
+    tip.style.left = left + "px";
+    tip.style.top = top + "px";
+    openIdx = i;
+  }
+
+  svg.addEventListener("click", (e) => {
+    const hit = e.target.closest("circle[data-i]");
+    if (!hit) { hideTip(); return; }
+    const i = parseInt(hit.dataset.i, 10);
+    if (openIdx === i) hideTip(); else showTip(i);
+  });
+  tip.addEventListener("click", (e) => {
+    if (e.target.closest("[data-close]")) hideTip();
+  });
+  wrap.querySelectorAll("tr.pareto-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const i = parseInt(row.dataset.i, 10);
+      if (openIdx === i) hideTip(); else showTip(i);
+    });
+  });
+  _paretoOutsideClick = (e) => { if (!wrap.contains(e.target)) hideTip(); };
+  document.addEventListener("click", _paretoOutsideClick);
+}
+
+// ---- Chargeback breakdown tooltip (portfolio table) ----
+// Reconstructs the same per-stop chargeback math the solver applies
+// (rate_per_hour x hours_late, capped at chargeback_cap - see
+// mabd_info()/chargeback_total in solver.py and _mabd_rate()/
+// evaluate_route() in hybrid_solver.py) from data already on the page:
+// the MABD constraints in state.currentCSD and this row's own
+// arrival_times_min. No backend change needed - if the two ever drift
+// apart, that's a bug to fix here, not a sign a backend endpoint is
+// missing.
+function chargebackBreakdownFor(result) {
+  const rows = [];
+  let total = 0;
+  if (!state.currentCSD || !result || !result.arrival_times_min) return { rows, total };
+  const dayStart = new Date("2026-04-20T14:00:00-05:00");
+
+  for (const c of state.currentCSD.constraints || []) {
+    if (c.type !== "MABD") continue;
+    const f = c.fields || {};
+    const stopId = f.stop_id;
+    const arrivalMin = result.arrival_times_min[stopId];
+    if (arrivalMin == null || !f.mabd_iso) continue;
+
+    const deadlineMin = (new Date(f.mabd_iso) - dayStart) / 60000;
+    if (arrivalMin <= deadlineMin) continue;
+
+    const hoursLate = (arrivalMin - deadlineMin) / 60;
+    const rate = Number(f.chargeback_rate_per_hour) || 0;
+    const cap = Number(f.chargeback_cap) || 0;
+    const raw = rate * hoursLate;
+    const amount = cap > 0 ? Math.min(raw, cap) : raw;
+    if (amount <= 0) continue;
+
+    total += amount;
+    rows.push({
+      stopId,
+      stopName: (state.stops[stopId] || {}).name || stopId,
+      deadline: f.mabd_iso,
+      arrivalMin,
+      hoursLate,
+      rate,
+      cap,
+      amount,
+      capped: cap > 0 && raw > cap,
+    });
+  }
+  return { rows, total };
+}
+
+function chgTipEl() {
+  let tip = document.getElementById("chgTip");
+  if (!tip) {
+    tip = document.createElement("div");
+    tip.id = "chgTip";
+    document.body.appendChild(tip);
+  }
+  return tip;
+}
+
+function chgTipHtml(rows, total) {
+  const lines = rows.map(r => `
+    <tr>
+      <td class="pr-3 font-medium">${esc(r.stopName)}</td>
+      <td class="text-right">$${r.amount.toFixed(2)}</td>
+    </tr>
+    <tr>
+      <td colspan="2" class="text-slate-500 pb-1">
+        Due ${fmtClock(r.deadlineMinFromStart)} &middot; arrived ${fmtClock(r.arrivalMin)}
+        &middot; ${r.hoursLate.toFixed(1)}h late &middot; $${r.rate}/hr${
+          r.cap > 0 ? `, capped at $${r.cap}${r.capped ? " (cap hit)" : ""}` : ""}
+      </td>
+    </tr>`).join("");
+  return `
+    <div class="font-semibold mb-1">Why this chargeback was added</div>
+    <table class="w-full">${lines}</table>
+    <div class="border-t mt-1 pt-1 flex justify-between font-semibold">
+      <span>Total</span><span>$${total.toFixed(2)}</span>
+    </div>`;
+}
+
+function showChgTip(cellEl, breakdown) {
+  const tip = chgTipEl();
+  // fmtClock expects minutes-from-DAY_START for both fields; deadline is
+  // stored as an ISO string above, so convert once here for display.
+  const dayStart = new Date("2026-04-20T14:00:00-05:00");
+  breakdown.rows.forEach(r => {
+    r.deadlineMinFromStart = (new Date(r.deadline) - dayStart) / 60000;
+  });
+  tip.innerHTML = chgTipHtml(breakdown.rows, breakdown.total);
+  tip.style.display = "block";
+  const r = cellEl.getBoundingClientRect();
+  let left = r.left, top = r.bottom + 6;
+  tip.style.left = "0px"; tip.style.top = "0px"; // measure first
+  const tw = tip.offsetWidth, th = tip.offsetHeight;
+  if (left + tw > window.innerWidth - 8) left = Math.max(8, window.innerWidth - tw - 8);
+  if (top + th > window.innerHeight - 8) top = Math.max(8, r.top - th - 6);
+  tip.style.left = left + "px";
+  tip.style.top = top + "px";
+}
+
+function hideChgTip() {
+  const tip = document.getElementById("chgTip");
+  if (tip) tip.style.display = "none";
+}
+
 function renderPortfolio(portfolio) {
   const tbody = document.getElementById("portfolioTable");
   tbody.innerHTML = "";
@@ -328,7 +629,7 @@ function renderPortfolio(portfolio) {
         <td class="p-2 text-right">$${m.fuel_cost_usd}</td>
         <td class="p-2 text-right">$${m.driver_labor_usd||0}</td>
         <td class="p-2 text-right">${m.co2_kg}</td>
-        <td class="p-2 text-right ${m.chargeback_usd>0?'text-red-600':''}">$${m.chargeback_usd}</td>
+        <td class="p-2 text-right chg-cell ${m.chargeback_usd>0?'has-chg text-red-600':''}">$${m.chargeback_usd}</td>
         <td class="p-2 text-right">${u.pallet_util_pct||0}</td>
         <td class="p-2 text-right font-bold ${isCheapest?'text-teal-700':''}">$${m.total_cost_usd||0}${isCheapest?' ★':''}</td>
         <td class="p-2 text-center">
@@ -342,6 +643,15 @@ function renderPortfolio(portfolio) {
       if (e.target.classList.contains("tender-btn")) return;  // let the button handle
       selectProfile(idx);
     });
+
+    if (r.feasible && m.chargeback_usd > 0) {
+      const chgCell = tr.querySelector(".chg-cell");
+      const breakdown = chargebackBreakdownFor(r);
+      chgCell.addEventListener("mouseenter", () => showChgTip(chgCell, breakdown));
+      chgCell.addEventListener("mouseleave", hideChgTip);
+      chgCell.addEventListener("click", (e) => e.stopPropagation());
+    }
+
     tbody.appendChild(tr);
   });
 

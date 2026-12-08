@@ -28,6 +28,31 @@ import solver
 import profiles as profiles_mod
 import broker
 
+try:
+    import hybrid_solver
+except Exception:  # pymoo/ortools-sat missing, or import error
+    hybrid_solver = None
+
+
+_HYBRID_ALIASES = ("hybrid", "cpsat_nsga3", "cpsat", "nsga3")
+
+
+def _default_backend() -> str:
+    return os.environ.get("SOLVER_BACKEND", "routing").strip().lower()
+
+
+def get_solver(backend: str | None = None):
+    """Route/portfolio solver backend.
+    Priority: explicit `backend` (from the request body) > SOLVER_BACKEND env var > 'routing'.
+    'routing' -> solver.py (OR-Tools Routing + GLS).
+    'hybrid'  -> hybrid_solver.py (CP-SAT anchors + NSGA-III front).
+    Falls back to 'routing' if the hybrid module failed to import.
+    """
+    name = (backend or _default_backend()).strip().lower()
+    if name in _HYBRID_ALIASES and hybrid_solver is not None:
+        return hybrid_solver
+    return solver
+
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
 
@@ -38,6 +63,8 @@ def index():
         "index.html",
         has_api_key=bool(os.environ.get("ANTHROPIC_API_KEY")),
         has_broker_key=bool(os.environ.get("RATELINX_API_KEY")),
+        hybrid_available=hybrid_solver is not None,
+        default_backend="hybrid" if _default_backend() in _HYBRID_ALIASES else "routing",
     )
 
 
@@ -98,8 +125,9 @@ def api_solve():
     weights = data.get("weights", {})
     total = sum(v for v in weights.values() if isinstance(v, (int, float))) or 1.0
     weights = {k: v / total for k, v in weights.items()}
-    results = solver.solve_scenarios(csd, weights)
-    return jsonify({"runs": results})
+    backend = get_solver(data.get("backend"))
+    results = backend.solve_scenarios(csd, weights)
+    return jsonify({"runs": results, "backend": backend.__name__})
 
 
 @app.route("/api/solve_portfolio", methods=["POST"])
@@ -111,8 +139,9 @@ def api_solve_portfolio():
     all_profiles = profiles_mod.list_profiles()
     profiles_to_run = ([p for p in all_profiles if p["id"] in wanted]
                        if wanted else all_profiles)
-    portfolio = solver.solve_portfolio(csd, profiles_to_run)
-    return jsonify({"portfolio": portfolio})
+    backend = get_solver(data.get("backend"))
+    portfolio = backend.solve_portfolio(csd, profiles_to_run)
+    return jsonify({"portfolio": portfolio, "backend": backend.__name__})
 
 
 @app.route("/api/tender", methods=["POST"])

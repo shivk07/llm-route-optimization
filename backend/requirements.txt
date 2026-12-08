@@ -1,3 +1,7 @@
 flask>=3.0.0
 ortools>=9.8.0
 anthropic>=0.40.0
+
+# Optional: enables the CP-SAT + NSGA-III hybrid solver (hybrid_solver.py).
+# Without it, hybrid_solver falls back to exact permutation enumeration.
+pymoo>=0.6.1

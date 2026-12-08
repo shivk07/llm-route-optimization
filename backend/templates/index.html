@@ -22,6 +22,12 @@
   .profile-row.selected { background: #ccfbf1; border-left: 4px solid #0f766e; }
   .tender-response { background: #ecfdf5; border: 1px solid #10b981; padding: 10px; border-radius: 6px; font-size: 12px; }
   .tender-response.error { background: #fef2f2; border-color: #ef4444; }
+  .chg-cell.has-chg { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
+  #chgTip { position: fixed; display: none; background: #fff; border: 1px solid #cbd5e1; border-radius: 6px;
+    box-shadow: 0 4px 14px rgba(0,0,0,.15); padding: 8px 10px; font-size: 11px; line-height: 1.4;
+    max-width: 300px; z-index: 50; }
+  #chgTip table { border-collapse: collapse; }
+  #chgTip td { padding: 2px 0; vertical-align: top; }
 </style>
 </head>
 <body class="bg-slate-50 text-slate-800">
@@ -49,6 +55,14 @@
       <div class="bg-white rounded-lg shadow p-3">
         <h2 class="text-sm font-semibold mb-2">1. Pick a freight document</h2>
         <select id="scenarioSelect" class="w-full border rounded p-2 text-sm"></select>
+        <div class="mt-3 flex items-center gap-2">
+          <label for="solverBackend" class="text-xs font-semibold text-slate-600 shrink-0">Solver engine</label>
+          <select id="solverBackend" class="flex-1 border rounded p-1 text-xs">
+            <option value="routing" {% if default_backend != 'hybrid' %}selected{% endif %}>OR-Tools Routing + GLS (solver.py)</option>
+            <option value="hybrid" {% if not hybrid_available %}disabled{% endif %} {% if default_backend == 'hybrid' %}selected{% endif %}>Hybrid CP-SAT + NSGA-III (hybrid_solver.py){% if not hybrid_available %} - unavailable{% endif %}</option>
+          </select>
+        </div>
+        <p class="mt-1 text-[10px] text-slate-500">Applies to both single-route and portfolio solves.</p>
         <button id="runPipeline" class="mt-3 w-full bg-teal-600 text-white text-sm py-2 rounded hover:bg-teal-700">
           Run full pipeline
         </button>
@@ -142,6 +156,16 @@
       <button id="resolve" class="bg-slate-800 text-white text-sm px-4 py-2 rounded hover:bg-slate-900">
         Re-solve with these weights
       </button>
+    </div>
+  </section>
+
+  <!-- 6. Pareto front (hybrid solver engine only) -->
+  <section class="bg-white rounded-lg shadow m-4 p-3">
+    <h2 class="text-sm font-semibold mb-2">6. Pareto front - single-route trade-off frontier
+      <span class="text-xs font-normal text-slate-500">(Hybrid solver engine only; refreshes on every solve)</span>
+    </h2>
+    <div id="paretoFront">
+      <p class="text-xs text-slate-500">Pick the Hybrid (CP-SAT + NSGA-III) solver engine and run a solve to see the non-dominated route options.</p>
     </div>
   </section>
 
