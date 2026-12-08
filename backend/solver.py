@@ -4,7 +4,9 @@ Stage 5 - Multi-objective VRP solver using Google OR-Tools.
 Features:
   - Weight-aware vehicle selection driven by the profile's objective weights
   - Hard regulatory constraints (HOS driving cap, hazmat zone exclusion)
-  - Time dimension with MABD and appointment-window enforcement
+  - Time dimension with hard appointment-window enforcement and a soft,
+    weight-priced MABD deadline (chargeback cost scales with the
+    "chargeback" objective weight)
   - Driver labor + detention cost model (on-duty vs off-duty wait split)
   - Load utilization tracking with opportunity cost for unused capacity
   - Portfolio solve: one route per retailer profile
@@ -80,6 +82,7 @@ def pick_vehicle(csd, weights=None):
         if not equipment_ok(v): continue
         if load["pallets"] > v.pallet_capacity: continue
         if load["weight_lb"] > v.payload_capacity_lb: continue
+        if load["cube_cuft"] > v.cube_capacity_cuft: continue
         candidates.append(v)
 
     if not candidates:
@@ -125,6 +128,9 @@ def apply_hazmat_exclusions(csd, stop_ids):
 
 
 def stop_time_window(csd, stop_id):
+    """Hard dock window for a stop. Only AppointmentWindow is hard here -
+    MABD is a soft deadline, priced via chargeback (see mabd_info() and its
+    use in solve()), so it must not shrink this hard range."""
     earliest, latest = 0, HORIZON_MIN
     for c in csd["constraints"]:
         f = c["fields"]
@@ -136,13 +142,24 @@ def stop_time_window(csd, stop_id):
                 latest = min(latest, int((we - DAY_START).total_seconds() // 60))
             except Exception:
                 pass
-        elif c["type"] == "MABD" and f.get("stop_id") == stop_id:
-            try:
-                mabd = datetime.fromisoformat(f["mabd_iso"])
-                latest = min(latest, int((mabd - DAY_START).total_seconds() // 60))
-            except Exception:
-                pass
     return max(0, earliest), max(earliest + 1, latest)
+
+
+def mabd_info(csd, stop_id):
+    """Return (deadline_minutes, chargeback_rate_per_hour, chargeback_cap)
+    for stop_id's MABD constraint, or None if it has no MABD."""
+    for c in csd["constraints"]:
+        if c["type"] == "MABD" and c["fields"].get("stop_id") == stop_id:
+            f = c["fields"]
+            try:
+                deadline = datetime.fromisoformat(f["mabd_iso"])
+                deadline_min = int((deadline - DAY_START).total_seconds() // 60)
+            except Exception:
+                continue
+            rate = float(f.get("chargeback_rate_per_hour", 0))
+            cap = float(f.get("chargeback_cap", 0)) or float("inf")
+            return deadline_min, rate, cap
+    return None
 
 
 def service_time_minutes(csd, stop_id):
@@ -172,6 +189,7 @@ def solve(csd, weights):
     w_time = float(weights.get("transit_time", 0.3))
     w_fuel = float(weights.get("fuel_cost", 0.2))
     w_carbon = float(weights.get("carbon", 0.15))
+    w_chargeback = float(weights.get("chargeback", 0.0))
 
     def arc_cost(from_idx, to_idx):
         a = manager.IndexToNode(from_idx)
@@ -209,7 +227,20 @@ def solve(csd, weights):
             time_dim.CumulVar(routing.Start(0)).SetRange(0, HORIZON_MIN)
             continue
         earliest, latest = stop_time_window(csd, sid)
-        time_dim.CumulVar(manager.NodeToIndex(node_idx)).SetRange(earliest, latest)
+        index = manager.NodeToIndex(node_idx)
+        time_dim.CumulVar(index).SetRange(earliest, latest)
+
+        # Soft MABD deadline: arriving after it is allowed (unlike
+        # AppointmentWindow) but costs w_chargeback * rate-per-minute for
+        # every minute late, so the chargeback slider actually steers the
+        # route/stop-order search instead of only being reported after the
+        # fact.
+        info = mabd_info(csd, sid)
+        if info is not None:
+            deadline_min, rate, _cap = info
+            coeff = int(round(w_chargeback * (rate / 60.0) * 100))
+            if coeff > 0:
+                time_dim.SetCumulVarSoftUpperBound(index, deadline_min, coeff)
 
     hos_hours = 11
     for c in csd["constraints"]:
@@ -270,11 +301,12 @@ def solve(csd, weights):
         sid = c["fields"].get("stop_id")
         if sid not in arrival_times:
             continue
-        latest = stop_time_window(csd, sid)[1]
-        if arrival_times[sid] > latest:
-            hours_late = (arrival_times[sid] - latest) / 60
-            rate = float(c["fields"].get("chargeback_rate_per_hour", 0))
-            cap = float(c["fields"].get("chargeback_cap", 0)) or float("inf")
+        info = mabd_info(csd, sid)
+        if info is None:
+            continue
+        deadline_min, rate, cap = info
+        if arrival_times[sid] > deadline_min:
+            hours_late = (arrival_times[sid] - deadline_min) / 60
             chargeback_total += min(rate * hours_late, cap)
 
     accessorial = 0.0
@@ -346,17 +378,25 @@ def solve(csd, weights):
     weight_util = (load["weight_lb"] / vehicle.payload_capacity_lb) if vehicle.payload_capacity_lb else 0.0
     unused_pallets = max(0, vehicle.pallet_capacity - load["pallets"])
     opportunity_cost_usd = unused_pallets * 55.0
+    fixed_vehicle_cost_usd = float(getattr(vehicle, "fixed_cost", 0.0) or 0.0)
 
     compliance_audit = []
     for c in csd["constraints"]:
+        if c["type"] == "MABD":
+            status = "priced"  # soft deadline, violation costs chargeback
+        elif c["category"] in ("Regulatory", "Temporal"):
+            status = "enforced"
+        else:
+            status = "objective"
         compliance_audit.append({
             "type": c["type"],
-            "status": "enforced" if c["category"] in ("Regulatory", "Temporal") else "objective",
+            "status": status,
             "source_span": c.get("source_span", ""),
         })
 
     total_cost = (fuel_cost + driver_labor_usd + accessorial
-                  + chargeback_total + opportunity_cost_usd)
+                  + chargeback_total + opportunity_cost_usd
+                  + fixed_vehicle_cost_usd)
 
     return {
         "feasible": True,
@@ -376,6 +416,7 @@ def solve(csd, weights):
             "co2_kg": round(co2_kg, 1),
             "chargeback_usd": round(chargeback_total, 2),
             "accessorial_usd": round(accessorial, 2),
+            "vehicle_fixed_cost_usd": round(fixed_vehicle_cost_usd, 2),
             "driver_labor_usd": round(driver_labor_usd, 2),
             "driver_labor_breakdown": {
                 "drive_minutes": drive_minutes,
