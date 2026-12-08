@@ -8,24 +8,33 @@ integration point.
 ## What's here
 
 ```
-app.py              Flask app - wires the pipeline stages behind a JSON API
-geography.py        Chicago-metro synthetic routing graph (15 stops, 6 vehicles)
-synthetic_docs.py   Three freight scenarios: pharma / retail / hazmat
-hco.py              Haulage Constraint Ontology - 9 constraint types
-extractor.py        Claude API constraint extractor (with canned fallback)
-solver.py           OR-Tools VRP: weight-aware vehicle pick + labor + utilization
-profiles.py         Seven retailer optimization profiles
-broker.py           Carrier broker adapter (mock + RateLinx stub)
-templates/index.html, static/app.js   Single-page UI with portfolio + map
+backend/                Python API (Flask) + solvers + tests
+  app.py                Flask app - wires the pipeline stages behind a JSON API (/api/*)
+  geography.py          Chicago-metro synthetic routing graph (15 stops, 6 vehicles)
+  synthetic_docs.py     Seven canned freight scenarios (also used by the tests)
+  hco.py                Haulage Constraint Ontology - 9 constraint types
+  extractor.py          Claude API constraint extractor (with canned fallback)
+  solver.py             OR-Tools VRP: weight-aware vehicle pick + labor + utilization
+  hybrid_solver.py      CP-SAT anchors + NSGA-III Pareto front solver
+  profiles.py           Seven retailer optimization profiles
+  broker.py             Carrier broker adapter (mock + RateLinx stub)
+  templates/, static/   Current single-page UI (served by Flask at /)
+  tests/                pytest suite for hybrid_solver
+frontend/               New front end (coming soon)
+docs/                   PROJECT_EXPLAINED.md, white paper, patent draft
+scripts/                One-off helper scripts
 ```
 
 ## Setup
 
 ```bash
-pip install -r requirements.txt
+python -m venv .venv
+# Windows: .\.venv\Scripts\Activate.ps1   macOS/Linux: source .venv/bin/activate
+pip install -r backend/requirements-dev.txt   # or backend/requirements.txt for runtime only
 ```
 
-Three dependencies: Flask, OR-Tools, anthropic.
+Runtime dependencies: Flask, OR-Tools, anthropic, pymoo (optional; enables
+the NSGA-III stage of `hybrid_solver`).
 
 ## Run
 
@@ -33,10 +42,18 @@ Three dependencies: Flask, OR-Tools, anthropic.
 # Optional: plug in real APIs
 export ANTHROPIC_API_KEY=sk-ant-...     # real LLM extraction (otherwise canned)
 export RATELINX_API_KEY=...             # real broker (otherwise mock)
+cd backend
 python app.py
 ```
 
 Open **http://localhost:5000**.
+
+## Test
+
+```bash
+cd backend
+pytest            # ~3.5 min; 4 xfails document a known _scalarize_select gap
+```
 
 ## The user journey
 
@@ -57,7 +74,7 @@ Open **http://localhost:5000**.
 7. **Print driver manifest** at the top-right produces a printable dispatch
    sheet for the currently-previewed route.
 
-## Retailer profiles (in `profiles.py`)
+## Retailer profiles (in `backend/profiles.py`)
 
 | Profile | Primary driver | Where it's used |
 |---|---|---|
@@ -131,5 +148,7 @@ Same nine items as before, plus three new carrier/profile-specific ones:
 | Stage 2 LLM extraction | `extractor.py` |
 | Stage 3 HCO normalization | `hco.py` |
 | Stage 4 Dual-principal weights | UI sliders + `profiles.py` |
-| Stage 5 Multi-objective solver | `solver.py` (`solve_portfolio`) |
+| Stage 5 Multi-objective solver | `solver.py` (`solve_portfolio`), `hybrid_solver.py` |
 | Tendering (new) | `broker.py` |
+
+All files above live in `backend/`.
