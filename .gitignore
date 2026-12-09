@@ -57,3 +57,6 @@ pnpm-debug.log*
 # Docs
 docs/legal/
 docs/PROJECT_EXPLAINED.md
+
+# Local working notes (never committed)
+working_docs/
