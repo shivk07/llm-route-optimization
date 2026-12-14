@@ -1,4 +1,5 @@
 import {
+  ArrowRight,
   ChartNoAxesCombined,
   Check,
   ChevronDown,
@@ -69,23 +70,61 @@ function ResultMetrics({ metrics }: { metrics: RouteMetrics }) {
   const entries = [
     ["Vehicle", metrics.vehicle],
     ["Miles", `${metrics.miles.toFixed(1)} mi`],
-    ["Drive time", metrics.driveTime],
     ["Fuel cost", currency.format(metrics.fuelCost)],
     ["Labour", currency.format(metrics.labourCost)],
-    ["CO₂", `${metrics.co2Kg.toFixed(1)} kg`],
     ["Penalty risk", currency.format(metrics.latePenaltyRisk)],
     ["Utilization", `${metrics.loadUtilization}%`],
-    ["Total cost", currency.format(metrics.totalCost)],
   ];
   return (
     <dl className="pw-report-grid">
       {entries.map(([label, value]) => (
-        <div key={label} className={label === "Total cost" ? "pw-total" : ""}>
+        <div key={label}>
           <dt>{label}</dt>
           <dd>{value}</dd>
         </div>
       ))}
     </dl>
+  );
+}
+
+function Readout({
+  metrics,
+  route,
+  stale,
+  quick,
+}: {
+  metrics: RouteMetrics;
+  route: string;
+  stale: boolean;
+  quick: boolean;
+}) {
+  const late = metrics.arrivals.filter(({ status }) => status !== "On time").length;
+  const rows = [
+    ["Total cost", currency.format(metrics.totalCost)],
+    ["Drive time", metrics.driveTime],
+    ["CO₂", `${metrics.co2Kg.toFixed(1)} kg`],
+    [
+      "On time",
+      `${metrics.arrivals.length - late}/${metrics.arrivals.length}`,
+      late ? `${currency.format(metrics.latePenaltyRisk)} penalty risk` : "No penalty risk",
+    ],
+  ];
+  return (
+    <section className="pw-readout" aria-label={`${route} result`} data-stale={stale || quick}>
+      <header>
+        <strong>{route}</strong>
+        <span>{quick ? "Provisional" : stale ? "Out of date: re-run to update" : "Latest run"}</span>
+      </header>
+      <dl>
+        {rows.map(([label, value, note]) => (
+          <div key={label}>
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+            {note && <small>{note}</small>}
+          </div>
+        ))}
+      </dl>
+    </section>
   );
 }
 
@@ -244,11 +283,12 @@ export function ResultsPane({
             <div className="pw-constraint-summary">
               <strong>Constraints in this run</strong>
               <span>
-                {constraintCounts.hard + constraintCounts.soft} constraints ·{" "}
+                {constraintCounts.hard + constraintCounts.soft}{" "}
+                {constraintCounts.hard + constraintCounts.soft === 1 ? "constraint" : "constraints"} ·{" "}
                 {constraintCounts.hard} hard · {constraintCounts.soft} soft
               </span>
-              <Link className="pw-text-action" to={constraintsPath}>
-                Review constraints
+              <Link className="pw-text-action pw-sign-link" to={constraintsPath}>
+                Review constraints <ArrowRight size={13} aria-hidden="true" />
               </Link>
             </div>
             <div className="pw-optimize-actions">
@@ -259,6 +299,7 @@ export function ResultsPane({
               {!!reason && <span>{reason}</span>}
             </div>
             {running && <JobTimeline progress={progress} />}
+            {metrics && route && <Readout metrics={metrics} route={route.name} stale={stale} quick={quick} />}
             {failed && (
               <p className="form-error" role="alert">
                 Optimization failed. Try again.
@@ -291,7 +332,7 @@ export function ResultsPane({
                 <tr>
                   <th scope="col">Stop</th>
                   <th scope="col">ETA</th>
-                  <th scope="col">Deadline</th>
+                  <th scope="col" className="pw-deadline">Deadline</th>
                   <th scope="col">Status</th>
                 </tr>
               </thead>
@@ -310,8 +351,11 @@ export function ResultsPane({
                           {stop?.name ?? arrival.stopId}
                         </button>
                       </td>
-                      <td>{arrival.eta}</td>
-                      <td>{arrival.deadline}</td>
+                      <td>
+                        {arrival.eta}
+                        <small className="pw-due">due {arrival.deadline}</small>
+                      </td>
+                      <td className="pw-deadline">{arrival.deadline}</td>
                       <td>
                         <Badge
                           tone={

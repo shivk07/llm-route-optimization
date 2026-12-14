@@ -1,5 +1,5 @@
 import { ArrowUpRight, ChevronDown, FileText, Highlighter } from "lucide-react";
-import type { CSSProperties, ReactNode, Ref } from "react";
+import type { ReactNode, Ref } from "react";
 import type { PlanWorkspaceData, ShippingDocument } from "../../api/types";
 import { features } from "../../config/features";
 import { CorrectionFeedback } from "../features/WorkspacePreviews";
@@ -43,6 +43,7 @@ export function DocumentPane({
   data,
   documentId,
   activeId,
+  hoverId = "",
   onDocument,
   onLink,
   paneRef,
@@ -51,6 +52,7 @@ export function DocumentPane({
   data: PlanWorkspaceData;
   documentId: string;
   activeId: string;
+  hoverId?: string;
   onDocument: (id: string) => void;
   onLink: (id: string, scroll: boolean) => void;
   paneRef: Ref<HTMLElement>;
@@ -78,7 +80,6 @@ export function DocumentPane({
           <div className="pw-scroll pw-document-scroll">
             <article className="pw-paper" key={doc.id}>
               <div className="pw-paper-head">
-                <span className="micro-label">SHIPPING DOCUMENT</span>
                 <h3>{doc.title}</h3>
                 <p>
                   {doc.id} <span className="inline-dot" /> {doc.caption}
@@ -97,12 +98,8 @@ export function DocumentPane({
                         {item ? (
                           <button
                             type="button"
-                            className={`pw-highlight pw-cat-${item.category.toLowerCase()}`}
-                            style={
-                              {
-                                "--confidence-strength": `${Math.round(13 + (item.confidence - 75) * 0.65)}%`,
-                              } as CSSProperties
-                            }
+                            className="pw-highlight"
+                            data-lit={hoverId === item.id}
                             aria-pressed={activeId === item.id}
                             title={`${item.category} · ${item.confidence}% confidence`}
                             data-highlight={item.id}
@@ -192,7 +189,6 @@ export function DocumentSidebar({
                   <li key={item.id}>
                     <button
                       type="button"
-                      className={`pw-cat-${item.category.toLowerCase()}`}
                       onClick={() => onExcerpt(item.id)}
                     >
                       <span className="pw-excerpt-mark" aria-hidden="true" />

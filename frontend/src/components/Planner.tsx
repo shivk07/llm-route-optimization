@@ -7,8 +7,6 @@ import {
   ChevronRight,
   FileText,
   LockKeyhole,
-  PanelRightClose,
-  PanelRightOpen,
   Play,
   Send,
 } from "lucide-react";
@@ -59,6 +57,8 @@ const formatDate = new Intl.DateTimeFormat("en-US", {
   year: "numeric",
   timeZone: "UTC",
 });
+
+const bandCurrency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 export interface PlannerRouteContext {
   plan?: Plan;
@@ -177,14 +177,8 @@ function PlanLayout({
   onDispatch,
 }: PlannerRouteContext & { plan: Plan }) {
   const [active, setActive] = useState("");
-  const [filter, setFilter] = useState(false);
-  const [showDocument, setShowDocument] = useState(true);
-  const [scrollRequest, setScrollRequest] = useState<{
-    pane: "document" | "constraints";
-    id: string;
-  }>();
+  const [scrollRequest, setScrollRequest] = useState<string>();
   const documentRef = useRef<HTMLElement>(null);
-  const constraintsRef = useRef<HTMLElement>(null);
   const docId =
     data?.documents.find(({ id }) => id === draft.documentId)?.id ?? data?.documents[0]?.id ?? "";
   const flow = data ? planFlow(plan, data, draft, running) : undefined;
@@ -220,14 +214,12 @@ function PlanLayout({
 
   useEffect(() => {
     if (!scrollRequest) return;
-    const { pane, id } = scrollRequest;
-    const target =
-      pane === "document"
-        ? documentRef.current?.querySelector(`[data-highlight="${CSS.escape(id)}"]`)
-        : constraintsRef.current?.querySelector(`[data-constraint="${CSS.escape(id)}"]`);
+    const target = documentRef.current?.querySelector(
+      `[data-highlight="${CSS.escape(scrollRequest)}"]`,
+    );
     const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     target?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    if (pane === "document" && !reduceMotion) {
+    if (!reduceMotion) {
       target?.animate(
         [{ outline: "3px solid var(--accent-ink)" }, { outline: "3px solid transparent" }],
         { duration: 900 },
@@ -273,26 +265,16 @@ function PlanLayout({
 
   function showExcerpt(id: string) {
     setActive(id);
-    setScrollRequest({ pane: "document", id });
+    setScrollRequest(id);
   }
-  function linkCard(id: string, scroll: boolean) {
+  function selectConstraint(id: string) {
     setActive(id);
     const sourceId = data?.constraints.find((item) => item.id === id)?.source.documentId;
     if (sourceId && sourceId !== docId) selectDocument(sourceId);
-    if (scroll) setShowDocument(true);
-    if ((showDocument || scroll) && (scroll || id !== active)) showExcerpt(id);
   }
   function linkHighlight(id: string, scroll: boolean) {
     setActive(id);
-    if (current === "document") {
-      if (scroll) showExcerpt(id);
-      return;
-    }
-    if (scroll) {
-      const item = data?.constraints.find((constraint) => constraint.id === id);
-      if (item && !needsReview(item, draft.reviews[id])) setFilter(false);
-    }
-    if (scroll || id !== active) setScrollRequest({ pane: "constraints", id });
+    if (scroll) showExcerpt(id);
   }
   function run() {
     if (flow && !optimizeReason) onOptimize(flow.inputs);
@@ -369,7 +351,7 @@ function PlanLayout({
         onDocument={selectDocument}
         onLink={linkHighlight}
         paneRef={documentRef}
-        showSwitcher={current === "constraints"}
+        showSwitcher={false}
       />
     );
     content =
@@ -415,37 +397,15 @@ function PlanLayout({
           </div>
         </div>
       ) : (
-        <div
-          className="pw-view-grid pw-constraints-grid"
-          data-document-visible={showDocument && !!docId}
-        >
-          <ConstraintsPane
-            data={data}
-            reviews={draft.reviews}
-            activeId={activeId}
-            pending={pendingReview}
-            filter={filter}
-            readOnly={locked || running}
-            onFilter={setFilter}
-            onLink={linkCard}
-            onReview={onReview}
-            paneRef={constraintsRef}
-            documentToggle={
-              docId && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  aria-expanded={showDocument}
-                  onClick={() => setShowDocument(!showDocument)}
-                >
-                  {showDocument ? <PanelRightClose size={14} /> : <PanelRightOpen size={14} />}
-                  {showDocument ? "Hide document" : "Show document"}
-                </Button>
-              )
-            }
-          />
-          {showDocument && docId && pane}
-        </div>
+        <ConstraintsPane
+          data={data}
+          reviews={draft.reviews}
+          readOnly={locked || running}
+          documentId={docId}
+          onDocument={selectDocument}
+          onSelect={selectConstraint}
+          onReview={onReview}
+        />
       );
   } else if (current === "optimize") {
     const hard = flow.inputs.constraints.filter(({ severity }) => severity === "Hard").length;
@@ -510,30 +470,94 @@ function PlanLayout({
     );
   }
 
+  // The decision band re-signs on every step change: where you are, and the next decision.
+  const bandRoute =
+    plan.routes.find(({ id }) => id === draft.routeId) ??
+    plan.routes.find(({ stops }) => stops.some(({ atRisk }) => atRisk)) ??
+    plan.routes[0];
+  const bandMetrics = plan.result?.routes.find(({ routeId }) => routeId === bandRoute?.id);
+  const onTime = bandMetrics?.arrivals.filter(({ status }) => status === "On time").length ?? 0;
+  const decided =
+    current === "document" && data
+      ? `${docId || "Document"} read: ${data.constraints.length} constraints found, ${
+          pendingReview ? `${pendingReview} to review.` : "all reviewed."
+        }`
+      : current === "constraints" && data
+        ? `All ${data.constraints.length} constraints reviewed. Ready to optimize.`
+        : current === "optimize" && bandRoute && bandMetrics
+          ? `${bandRoute.name} ready: ${bandCurrency.format(bandMetrics.totalCost)}, ${
+              bandMetrics.driveTime
+            }, ${onTime} of ${bandMetrics.arrivals.length} stops on time. Compare it against the other profiles.`
+          : "";
+  const band: { label: string; message: string } =
+    !data || !flow
+      ? { label: "Loading", message: waiting }
+      : reason
+        ? { label: "Not ready", message: reason }
+        : current === "optimize" && !flow.completed.optimize
+          ? {
+              label: running ? "Optimizing" : "Next",
+              message: optimizeReason || "Set your priorities, then run the optimizer.",
+            }
+          : current === "dispatch"
+            ? {
+                label: dispatched ? "Done" : "Next",
+                message: sendReason || "Send this route to the carrier.",
+              }
+            : next && nextReason
+              ? { label: `Before ${stepLabels[next].toLowerCase()}`, message: nextReason }
+              : next
+                ? {
+                    label: "Next",
+                    message: decided || `Continue to ${stepLabels[next].toLowerCase()}.`,
+                  }
+                : { label: "Next", message: "" };
+
   return (
     <div className="page plan-workspace">
       <header className="pw-header">
-        <div>
-          <Link className="plans-back" to="/plans">
-            <ArrowLeft size={14} /> All plans
-          </Link>
-          <div className="pw-heading">
-            <h1>{plan.name}</h1>
-            <PlanBadge status={plan.status} />
-          </div>
-          <p>
-            <span>{plan.id}</span>
-            <span className="inline-dot" />
-            <span>{plan.region}</span>
-            <span className="inline-dot" />
-            <span>
-              <CalendarDays size={13} />
-              {formatDate.format(new Date(plan.date))}
-            </span>
-          </p>
+        <Link className="plans-back" to="/plans">
+          <ArrowLeft size={14} /> All plans
+        </Link>
+        <div className="pw-heading">
+          <h1>{plan.name}</h1>
+          <PlanBadge status={plan.status} />
         </div>
-        {primary}
+        <p>
+          <span>{plan.id}</span>
+          <span className="inline-dot" />
+          <span>{plan.region}</span>
+          <span className="inline-dot" />
+          <span>
+            <CalendarDays size={13} />
+            {formatDate.format(new Date(plan.date))}
+          </span>
+        </p>
       </header>
+      {features.stepBand ? (
+        <section className="pw-band" aria-label="Current step">
+          <span className="pw-band-number" aria-hidden="true">
+            {index + 1}
+          </span>
+          <div className="pw-band-where">
+            <h2>
+              <span className="pw-sr">
+                Step {index + 1} of {planSteps.length}:{" "}
+              </span>
+              {stepLabels[current]}
+            </h2>
+          </div>
+          <div className="pw-band-next" key={`${current}:${band.message}`} aria-live="polite">
+            <small>{band.label}</small>
+            <p>{band.message}</p>
+          </div>
+          <div className="pw-band-action">{primary}</div>
+        </section>
+      ) : (
+        <h2 className="pw-sr">
+          Step {index + 1} of {planSteps.length}: {stepLabels[current]}
+        </h2>
+      )}
       <nav className="pw-stepper" aria-label="Plan workflow">
         <ol>
           {planSteps.map((item, position) => {
@@ -601,12 +625,15 @@ function PlanLayout({
           {previous && (
             <Button asChild variant="outline">
               <Link to={planPath(plan.id, previous)}>
-                <ArrowLeft size={15} /> Back to {stepLabels[previous].toLowerCase()}
+                <ArrowLeft size={15} />
+                <span>
+                  Back<span className="pw-back-step"> to {stepLabels[previous].toLowerCase()}</span>
+                </span>
               </Link>
             </Button>
           )}
         </div>
-        <div className="pw-footer-next">
+        <div className="pw-footer-next" data-duplicate={features.stepBand ? "band" : undefined}>
           {(next ? nextReason : !dispatched && sendReason) && (
             <span>{next ? nextReason : sendReason}</span>
           )}

@@ -629,6 +629,7 @@ export default function App() {
           </button>
           <div className="demo-indicator" title="Demo workspace">
             <span className="demo-dot" />
+            <span className="demo-short">Demo data</span>
             <div>
               <strong>Demo workspace</strong>
               <small>Mock data enabled</small>

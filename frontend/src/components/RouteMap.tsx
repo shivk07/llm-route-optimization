@@ -21,7 +21,10 @@ import { features } from "../config/features";
 import { maplibre } from "./mapEngine";
 import { Badge, Button, Menu, MenuItem } from "./ui/primitives";
 
-export const routeColors = { teal: "#148479", blue: "#3574ce", violet: "#825ac5" };
+// Route series are told apart by stroke pattern, not hue: sign yellow stays reserved for wayfinding.
+export const routeColors = { teal: "#0b0b0b", blue: "#55595f", violet: "#2f3d57" };
+const routeColorsDark = { teal: "#f4f4f4", blue: "#a9adb3", violet: "#9fb0d0" };
+const routeDash = { teal: [1, 0], blue: [2, 1.4], violet: [0.6, 1.4] };
 const stopLegend: Record<StopKind, { label: string; icon: typeof Warehouse }> = {
   distribution: { label: "Distribution centre", icon: Building2 },
   store: { label: "Store", icon: Store },
@@ -143,7 +146,7 @@ export function RouteMap({
       type: "FeatureCollection" as const,
       features: visible.map((route) => ({
         type: "Feature" as const,
-        properties: { color: routeColors[route.color] },
+        properties: { color: (dark ? routeColorsDark : routeColors)[route.color], dash: route.color },
         geometry: {
           type: "LineString" as const,
           coordinates: displayRoute(route, plan.depot, features.roadGeometry).coordinates,
@@ -271,7 +274,22 @@ export function RouteMap({
                 id="route-color"
                 type="line"
                 layout={{ "line-cap": "round", "line-join": "round" }}
+                filter={["==", ["get", "dash"], "teal"]}
                 paint={{ "line-color": ["get", "color"], "line-width": 3.5 }}
+              />
+              <Layer
+                id="route-color-dashed"
+                type="line"
+                layout={{ "line-join": "round" }}
+                filter={["==", ["get", "dash"], "blue"]}
+                paint={{ "line-color": ["get", "color"], "line-width": 3.5, "line-dasharray": routeDash.blue }}
+              />
+              <Layer
+                id="route-color-dotted"
+                type="line"
+                layout={{ "line-cap": "round", "line-join": "round" }}
+                filter={["==", ["get", "dash"], "violet"]}
+                paint={{ "line-color": ["get", "color"], "line-width": 3.5, "line-dasharray": routeDash.violet }}
               />
             </Source>
             <Marker longitude={plan.depot[0]} latitude={plan.depot[1]}>

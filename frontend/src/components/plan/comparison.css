@@ -17,7 +17,7 @@
 .cmp-heading p {
   margin-top: 4px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13.5px;
 }
 .cmp-heading-tools {
   display: flex;
@@ -30,7 +30,7 @@
 }
 .cmp-table-card .section-head h3,
 .cmp-chart h3 {
-  font-size: 14px;
+  font-size: 15.5px;
   font-weight: 750;
   letter-spacing: -0.15px;
 }
@@ -45,7 +45,7 @@
 .cmp-table-legend {
   gap: 14px;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .cmp-star {
   fill: currentColor;
@@ -188,7 +188,7 @@
   gap: 5px;
 }
 .cmp-axis-button > span {
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 750;
   padding: 1px 4px;
   border-radius: 3px;
@@ -235,7 +235,7 @@
   stroke-width: 2.5px;
   stroke-linejoin: round;
   font-family: inherit;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 650;
 }
 .cmp-plot-point[data-selected="true"] .cmp-plot-label {
@@ -251,10 +251,10 @@
   border-radius: 6px;
   background: var(--card);
   color: var(--text);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .cmp-tooltip strong {
-  font-size: 11px;
+  font-size: 12.5px;
   color: var(--ink);
 }
 .cmp-tooltip span {
@@ -269,7 +269,7 @@
   border-top: 1px solid var(--line);
   padding: 5px 12px;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .cmp-chart-legend svg {
   color: var(--accent-ink);
@@ -298,7 +298,7 @@
   border-radius: 6px;
   background: var(--accent-tint);
   color: var(--text);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .cmp-rationale-heading {
   display: flex;
@@ -312,7 +312,7 @@
 .cmp-rationale-heading span {
   margin-left: auto;
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 11px;
 }
 .cmp-rationale p {
   margin-top: 3px;
@@ -324,7 +324,7 @@
 }
 .compare-preview .map-legend {
   min-height: 32px;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 
 @media (min-width: 900px) {
@@ -371,6 +371,6 @@
     flex-wrap: wrap;
   }
   .cmp-rationale-heading span {
-    font-size: 9px;
+    font-size: 11px;
   }
 }

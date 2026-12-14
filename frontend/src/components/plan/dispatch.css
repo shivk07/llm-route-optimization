@@ -17,7 +17,7 @@
 .dsp-heading p {
   margin-top: 4px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 13.5px;
 }
 .dsp-heading-tools {
   display: flex;
@@ -56,14 +56,14 @@
 }
 .dsp-card-head h3 {
   color: var(--ink);
-  font-size: 14px;
+  font-size: 15.5px;
   font-weight: 750;
   letter-spacing: -0.13px;
 }
 .dsp-card-head p {
   margin-top: 1px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .dsp-card-icon {
   display: grid;
@@ -102,21 +102,21 @@
 .dsp-handoff-fields dt,
 .dsp-confirmation-fields dt {
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dsp-route-metrics dd,
 .dsp-handoff-fields dd,
 .dsp-confirmation-fields dd {
   margin-top: 2px;
   color: var(--ink);
-  font-size: 13px;
+  font-size: 14.5px;
   font-weight: 700;
 }
 .dsp-route-metrics small,
 .dsp-handoff-fields small,
 .dsp-confirmation-fields small {
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
 }
 .dsp-sequence-heading {
@@ -128,12 +128,12 @@
 }
 .dsp-sequence-heading h4 {
   color: var(--ink);
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 750;
 }
 .dsp-sequence-heading span {
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dsp-summary .dsp-stops table {
   white-space: normal;
@@ -143,7 +143,7 @@
   height: auto;
   padding: 6px 8px;
   vertical-align: middle;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .dsp-summary .dsp-stops :is(th, td):first-child {
   width: 37px;
@@ -160,7 +160,7 @@
 .dsp-summary .dsp-stops td small {
   display: block;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dsp-stop-instructions {
   display: grid;
@@ -169,7 +169,7 @@
   margin-top: 4px;
   list-style: disc;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dsp-stop-number {
   display: grid;
@@ -179,7 +179,7 @@
   border-radius: 4px;
   background: var(--accent-tint);
   color: var(--accent-ink);
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 700;
 }
 .dsp-summary-foot {
@@ -188,7 +188,7 @@
   padding: 9px 12px;
   border-top: 1px solid var(--line);
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .dsp-summary-foot svg {
   flex: none;
@@ -226,7 +226,7 @@
   border-radius: 5px;
   background: var(--surface);
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dsp-handoff-status strong {
   color: var(--text);
@@ -244,7 +244,7 @@
   border-radius: 5px;
   background: var(--amber-bg);
   color: var(--amber);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .dsp-send-note > svg {
   flex: none;
@@ -261,7 +261,7 @@
   align-items: center;
   gap: 3px;
   margin-top: 4px;
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 750;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -281,7 +281,7 @@
   align-items: center;
   gap: 4px;
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 .dsp-receipt-empty {
   display: flex;
@@ -302,13 +302,13 @@
 }
 .dsp-receipt-empty strong {
   color: var(--text);
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 700;
 }
 .dsp-receipt-empty p {
   margin-top: 2px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .dsp-payload {
   border-top: 1px solid var(--line);
@@ -320,7 +320,7 @@
   padding: 8px 12px;
   cursor: pointer;
   color: var(--text);
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 650;
   list-style: none;
 }
@@ -346,7 +346,7 @@
   border-radius: 5px;
   background: var(--surface);
   color: var(--text);
-  font-size: 10.5px;
+  font-size: 12px;
 }
 
 /* The preview uses the same paper layout as print, in either workspace theme. */
@@ -360,7 +360,7 @@
   background: #fff;
   color: #17232d;
   color-scheme: light;
-  font-size: 11px;
+  font-size: 12.5px;
 }
 .driver-sheet-head {
   display: flex;
@@ -376,7 +376,7 @@
   gap: 5px;
   margin-bottom: 3px;
   color: #096d61;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.08em;
 }
@@ -400,7 +400,7 @@
 .driver-sheet-reference span,
 .driver-sheet-fields dt {
   color: #576977;
-  font-size: 10px;
+  font-size: 11.5px;
 }
 .driver-sheet-fields {
   display: grid;
@@ -424,13 +424,13 @@
   margin-top: 8px;
 }
 .driver-sheet-paper h3 {
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 750;
 }
 .driver-sheet-stops h3 span {
   margin-left: 5px;
   color: #576977;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 500;
 }
 .driver-sheet-stops table {
@@ -446,7 +446,7 @@
 }
 .driver-sheet-stops th {
   background: #f4f7f8;
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 750;
 }
 .driver-sheet-stops :is(th, td):nth-child(3) {
@@ -464,7 +464,7 @@
 .driver-sheet-paper footer {
   margin-top: 6px;
   color: #576977;
-  font-size: 9px;
+  font-size: 11px;
 }
 
 @media (max-width: 1279px) {
