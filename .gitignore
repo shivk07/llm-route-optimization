@@ -53,10 +53,14 @@ yarn-error.log*
 pnpm-debug.log*
 *.tsbuildinfo
 .env.*.local
+.impeccable/
 
 # Docs
 docs/legal/
 docs/PROJECT_EXPLAINED.md
+amazon_routing_sample/
+DESIGN.md
+PRODUCT.md
 
 # Local working notes (never committed)
 working_docs/
